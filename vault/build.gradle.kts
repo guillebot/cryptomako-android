@@ -37,10 +37,23 @@ android {
     }
 }
 
+configurations.configureEach {
+    resolutionStrategy.force(
+        "com.google.guava:guava:33.8.0-android",
+        "org.cryptomator:siv-mode:2.0.0-rc1",
+    )
+}
+
 dependencies {
-    api("org.cryptomator:cryptolib:2.2.2")
-    // Guava Android-friendly; cryptolib pulls jre variant — force android
-    implementation("com.google.guava:guava:33.3.1-android")
+    api("org.cryptomator:cryptolib:2.4.0")
+    // Strict pin: cryptolib resolves guava-jre unless forced; Android needs -android (CVE-2026-102554).
+    implementation("com.google.guava:guava:33.8.0-android") {
+        because("CVE-2026-102554; prevent cryptolib from pulling guava-jre")
+    }
+    // cryptolib 2.4.0 still depends on siv-mode 1.6.1 (shaded BC 1.80); 2.0.0-rc1 has no shaded BC.
+    implementation("org.cryptomator:siv-mode:2.0.0-rc1") {
+        because("siv-mode 1.6.1 embeds vulnerable Bouncy Castle 1.80")
+    }
     implementation("com.google.code.gson:gson:2.13.2")
     implementation("org.slf4j:slf4j-nop:2.0.17")
 
