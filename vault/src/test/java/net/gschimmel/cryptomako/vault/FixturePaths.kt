@@ -11,4 +11,11 @@ object FixturePaths {
         )
         return roots.firstOrNull { File(it, "vault").isDirectory }
     }
+
+    /** `fixtures/interop/<platform>/PASSWORD.txt` (see monorepo interop README). */
+    fun interopPasswordFile(platform: String): File? {
+        val root = interop(platform) ?: return null
+        val candidate = File(root, "PASSWORD.txt")
+        return candidate.takeIf { it.isFile }
+    }
 }
