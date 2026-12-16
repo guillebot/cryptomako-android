@@ -1,9 +1,12 @@
-# Cryptomator cryptolib (ServiceLoader + reflection)
--keep class org.cryptomator.cryptolib.** { *; }
--keep class org.cryptomator.siv.** { *; }
+# Cryptomator cryptolib (ServiceLoader + reflection); narrow keeps so R8 can strip unused shaded BC
+-keepclassmembers class * implements org.cryptomator.cryptolib.api.CryptorProvider { *; }
 -keep class org.cryptomator.cryptolib.v1.CryptorProviderImpl { *; }
 -keep class org.cryptomator.cryptolib.v2.CryptorProviderImpl { *; }
--keep class org.cryptomator.cryptolib.common.** { *; }
+-keep class org.cryptomator.cryptolib.api.CryptorProvider$Scheme { *; }
+-keep class org.cryptomator.cryptolib.common.MasterkeyFileAccess { *; }
+-keep class org.cryptomator.cryptolib.common.DecryptingReadableByteChannel { *; }
+-keep class org.cryptomator.cryptolib.common.EncryptingWritableByteChannel { *; }
+-keep class com.google.common.io.BaseEncoding { *; }
 
 # Keep AGPL / About strings referenced from code
 -keepclassmembers class net.gschimmel.cryptomako.R$string { *; }
