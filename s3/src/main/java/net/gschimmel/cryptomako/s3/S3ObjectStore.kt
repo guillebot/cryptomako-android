@@ -1,9 +1,11 @@
 package net.gschimmel.cryptomako.s3
 
+import net.gschimmel.cryptomako.store.ConditionalPut
 import net.gschimmel.cryptomako.store.ListedObject
 import net.gschimmel.cryptomako.store.ObjectStore
 import net.gschimmel.cryptomako.store.ObjectStoreException
 import net.gschimmel.cryptomako.store.PrefixListing
+import net.gschimmel.cryptomako.store.PutCondition
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -86,16 +88,95 @@ class S3ObjectStore(
     }
 
     override fun putObject(key: String, data: ByteArray) {
+        putObjectIf(key, data, PutCondition.NONE)
+    }
+
+    override fun putObjectIf(key: String, data: ByteArray, condition: PutCondition): String {
         val payloadHash = SigV4.sha256Hex(data)
-        val request = signedRequest(
+        var attempt = 0
+        while (true) {
+            attempt++
+            val request = signedPutRequest(key, data, payloadHash, condition, useConditional = attempt == 1)
+            val (code, body) = execute(request, key)
+            if (attempt == 1 && conditionalRejected(code, body)) {
+                continue
+            }
+            checkResponse(code, key, body)
+            return etagFromPut(key, data)
+        }
+    }
+
+    override fun copyObject(fromKey: String, toKey: String) {
+        val request = signedCopyRequest(fromKey, toKey)
+        val (code, body) = execute(request, toKey)
+        checkResponse(code, toKey, body)
+    }
+
+    private fun conditionalRejected(code: Int, body: ByteArray): Boolean {
+        if (code != 400) return false
+        val text = body.toString(Charsets.UTF_8)
+        return text.contains("If-Match", ignoreCase = true) ||
+            text.contains("If-None-Match", ignoreCase = true) ||
+            text.contains("NotImplemented", ignoreCase = true)
+    }
+
+    private fun etagFromPut(key: String, data: ByteArray): String {
+        return try {
+            headObject(key).eTag ?: ConditionalPut.memETag(data)
+        } catch (_: ObjectStoreException) {
+            ConditionalPut.memETag(data)
+        }
+    }
+
+    private fun signedPutRequest(
+        key: String,
+        data: ByteArray,
+        payloadHash: String,
+        condition: PutCondition,
+        useConditional: Boolean,
+    ): Request {
+        val extraHeaders = mutableListOf<Pair<String, String>>()
+        if (useConditional) {
+            when {
+                condition.ifNoneMatch -> extraHeaders.add("If-None-Match" to "*")
+                condition.ifMatch != null -> {
+                    val etag = ConditionalPut.normalizeEtag(condition.ifMatch!!)
+                    extraHeaders.add("If-Match" to "\"$etag\"")
+                }
+            }
+        }
+        return signedRequest(
             method = "PUT",
             key = key,
             query = emptyList(),
             payloadHash = payloadHash,
             body = data,
+            extraHeaders = extraHeaders,
         )
-        val (code, body) = execute(request, key)
-        checkResponse(code, key, body)
+    }
+
+    private fun signedCopyRequest(fromKey: String, toKey: String): Request {
+        val copySource = if (config.pathStyle) {
+            "/${config.bucket}/$fromKey"
+        } else {
+            "/$fromKey"
+        }
+        val url = buildUrl(toKey, emptyList())
+        val uri = URI.create(url.toString())
+        val headers = mutableListOf(
+            "x-amz-copy-source" to SigV4.uriEncode(copySource, encodeSlash = false),
+        )
+        val signedHeaders = SigV4.sign(
+            method = "PUT",
+            uri = uri,
+            credentials = credentials,
+            payloadHash = SigV4.EMPTY_PAYLOAD_SHA256,
+            extraHeaders = headers.associate { it.first to it.second },
+        )
+        val builder = Request.Builder().url(url).put(ByteArray(0).toRequestBody(null))
+        for ((name, value) in headers) builder.header(name, value)
+        for ((name, value) in signedHeaders) builder.header(name, value)
+        return builder.build()
     }
 
     override fun deleteObject(key: String) {
@@ -110,6 +191,7 @@ class S3ObjectStore(
         query: List<Pair<String, String>>,
         payloadHash: String = SigV4.EMPTY_PAYLOAD_SHA256,
         body: ByteArray? = null,
+        extraHeaders: List<Pair<String, String>> = emptyList(),
     ): Request {
         val url = buildUrl(key, query)
         val uri = URI.create(url.toString())
@@ -118,8 +200,12 @@ class S3ObjectStore(
             uri = uri,
             credentials = credentials,
             payloadHash = payloadHash,
+            extraHeaders = extraHeaders.associate { it.first to it.second },
         )
         val builder = Request.Builder().url(url)
+        for ((name, value) in extraHeaders) {
+            builder.header(name, value)
+        }
         if (body != null) {
             builder.method(method, body.toRequestBody("application/octet-stream".toMediaType()))
             builder.header("Content-Length", body.size.toString())
@@ -165,6 +251,7 @@ class S3ObjectStore(
     private fun checkResponse(code: Int, key: String, body: ByteArray) {
         when (code) {
             in 200..299 -> return
+            412, 409 -> throw ObjectStoreException.PreconditionFailed(key)
             404 -> throw ObjectStoreException.NotFound(key)
             403 -> {
                 val detail = body.toString(Charsets.UTF_8).take(512)

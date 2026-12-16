@@ -83,7 +83,7 @@ Non-secret JSON keys (SharedPreferences):
 4. `CryptorProvider` → list / download / upload via filename + content cryptors.
 
 Download: ciphertext `getObject` → decrypt with cryptolib channels.  
-Upload (small files): encrypt name + content → `putObject` ciphertext (`.c9r` or shortened `.c9s` + `contents.c9r`). Success requires ObjectStore put completion.
+Upload (small files): **padded** base64url encrypted names (`.c9r` or padded `.c9s/`), **encrypted** `dirid.c9r`, conditional `putObject` (see `docs/conditional-uploads.md`), and **CryptoMako Trash** instead of hard delete. Readers still open legacy unpadded names and plaintext `dirid.c9r`.
 
 
 ## Backup Sync (SAF)

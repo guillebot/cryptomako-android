@@ -1,9 +1,9 @@
 package net.gschimmel.cryptomako.vault
 
+import com.google.common.io.BaseEncoding
 import org.cryptomator.cryptolib.api.FileNameCryptor
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
-import java.util.Base64
 
 internal object DirLayout {
     const val DATA_DIR = "d"
@@ -24,9 +24,17 @@ internal object DirLayout {
         return "${p}$DATA_DIR/$head/$tail/"
     }
 
+    /** Padded base64url(SHA-1(full encrypted name)), matching stock Cryptomator / CryptoMako 1.2.8+. */
     fun shortenedName(ciphertextFileName: String): String {
         val digest = MessageDigest.getInstance("SHA-1").digest(ciphertextFileName.toByteArray(StandardCharsets.UTF_8))
-        val b64 = Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
+        val b64 = BaseEncoding.base64Url().encode(digest)
+        return b64 + SHORT_SUFFIX
+    }
+
+    /** Legacy unpadded .c9s folder name (pre-1.2.8 CryptoMako). Readers only. */
+    fun shortenedNameUnpadded(ciphertextFileName: String): String {
+        val digest = MessageDigest.getInstance("SHA-1").digest(ciphertextFileName.toByteArray(StandardCharsets.UTF_8))
+        val b64 = BaseEncoding.base64Url().omitPadding().encode(digest)
         return b64 + SHORT_SUFFIX
     }
 
