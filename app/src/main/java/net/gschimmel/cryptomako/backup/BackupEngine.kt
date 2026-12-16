@@ -3,6 +3,7 @@ package net.gschimmel.cryptomako.backup
 import android.content.Context
 import android.net.Uri
 import net.gschimmel.cryptomako.vault.NodeKind
+import net.gschimmel.cryptomako.security.PendingUploads
 import net.gschimmel.cryptomako.vault.VaultException
 import net.gschimmel.cryptomako.vault.VaultSession
 import java.io.IOException
@@ -113,7 +114,9 @@ class BackupEngine(
                     skipped++
                     filesDone++
                 } else {
-                    session.createOrOverwriteFile(parentDirId, name, bytes)
+                    PendingUploads.track {
+                        session.createOrOverwriteFile(parentDirId, name, bytes)
+                    }
                     bytesDone += bytes.size.toLong()
                     filesDone++
                 }
