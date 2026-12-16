@@ -12,6 +12,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
@@ -39,7 +40,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import net.gschimmel.cryptomako.s3.S3Config
 import net.gschimmel.cryptomako.s3.S3ObjectStore
+import net.gschimmel.cryptomako.security.LockWithLeaveNoTraces
+import net.gschimmel.cryptomako.security.PendingUploads
+import net.gschimmel.cryptomako.security.VaultLocalCache
+import net.gschimmel.cryptomako.settings.LeaveNoTraces
 import net.gschimmel.cryptomako.settings.SettingsStore
+import net.gschimmel.cryptomako.settings.VaultIdentity
 import net.gschimmel.cryptomako.settings.VaultSettings
 import net.gschimmel.cryptomako.store.LocalFilesystemObjectStore
 import net.gschimmel.cryptomako.store.ObjectStore
@@ -82,6 +88,8 @@ fun CryptoMakoApp() {
     var accessKey by remember { mutableStateOf(initial.accessKey) }
     var secretKey by remember { mutableStateOf(initialSecret) }
     var pathStyle by remember { mutableStateOf(initial.pathStyle) }
+    var leaveNoTracesWhenLocked by remember { mutableStateOf(initial.leaveNoTracesWhenLocked) }
+    var showLockEraseDialog by remember { mutableStateOf(false) }
 
     var passphrase by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
@@ -98,20 +106,32 @@ fun CryptoMakoApp() {
     var remoteChanged by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
+    fun connectionSettings(): VaultSettings = VaultSettings(
+        storageMode = storageMode,
+        endpoint = endpoint.trim(),
+        region = region.trim().ifEmpty { "us-east-1" },
+        bucket = bucket.trim(),
+        prefix = prefix.trim(),
+        accessKey = accessKey.trim(),
+        localVaultPath = vaultPath.trim(),
+        autoReconnect = false,
+        pathStyle = pathStyle,
+        leaveNoTracesWhenLocked = leaveNoTracesWhenLocked,
+    )
+
+    val vaultKey = remember(
+        storageMode,
+        vaultPath,
+        endpoint,
+        bucket,
+        prefix,
+        leaveNoTracesWhenLocked,
+    ) { VaultIdentity.key(connectionSettings()) }
+
+    val vaultLocalCache = remember(vaultKey) { VaultLocalCache(context, vaultKey) }
+
     fun persistSettings() {
-        settingsStore.save(
-            VaultSettings(
-                storageMode = storageMode,
-                endpoint = endpoint.trim(),
-                region = region.trim().ifEmpty { "us-east-1" },
-                bucket = bucket.trim(),
-                prefix = prefix.trim(),
-                accessKey = accessKey.trim(),
-                localVaultPath = vaultPath.trim(),
-                autoReconnect = false,
-                pathStyle = pathStyle,
-            ),
-        )
+        settingsStore.save(connectionSettings())
         if (secretKey.isNotEmpty()) {
             settingsStore.saveSecretKey(secretKey.toCharArray())
         }
@@ -135,12 +155,7 @@ fun CryptoMakoApp() {
     fun vaultPrefix(): String =
         if (storageMode == VaultSettings.StorageMode.S3) prefix.trim() else ""
 
-    fun lockVault() {
-        // High parity: cancel Backup Sync WorkManager first, then tear down in-process session.
-        // EncryptedSharedPreferences / Keystore stay untouched (Forget credentials deferred).
-        RemoteChangeWatcher.onVaultLocked()
-        remoteChanged = false
-        LockVault.perform(context)
+    fun clearSessionUi() {
         session = null
         nodes = emptyList()
         recursivePaths = emptyList()
@@ -150,6 +165,34 @@ fun CryptoMakoApp() {
         breadcrumb = listOf("" to VaultSession.ROOT_DIR_ID)
         screen = Screen.Unlock
         status = null
+        remoteChanged = false
+    }
+
+    fun lockVault() {
+        RemoteChangeWatcher.onVaultLocked()
+        LockVault.perform(context)
+        clearSessionUi()
+    }
+
+    fun performLockAndErase() {
+        busy = true
+        scope.launch {
+            LockWithLeaveNoTraces.waitForPendingUploads()
+            withContext(Dispatchers.IO) {
+                LockWithLeaveNoTraces.lockAndErase(context, vaultKey)
+            }
+            busy = false
+            clearSessionUi()
+            status = "Vault locked and local copies erased"
+        }
+    }
+
+    fun requestLock() {
+        if (leaveNoTracesWhenLocked && session != null) {
+            showLockEraseDialog = true
+        } else {
+            lockVault()
+        }
     }
 
     LaunchedEffect(session) {
@@ -188,7 +231,7 @@ fun CryptoMakoApp() {
                     if (session != null) {
                         TextButton(onClick = { screen = Screen.Backup }) { Text("Backup") }
                         TextButton(onClick = { screen = Screen.About }) { Text("About") }
-                        TextButton(onClick = { lockVault() }) { Text("Lock") }
+                        TextButton(onClick = { requestLock() }) { Text("Lock") }
                     } else if (screen == Screen.Settings || screen == Screen.Unlock) {
                         TextButton(onClick = { screen = Screen.About }) { Text("About") }
                     }
@@ -223,6 +266,8 @@ fun CryptoMakoApp() {
                     onSecretKey = { secretKey = it },
                     pathStyle = pathStyle,
                     onPathStyle = { pathStyle = it },
+                    leaveNoTracesWhenLocked = leaveNoTracesWhenLocked,
+                    onLeaveNoTraces = { leaveNoTracesWhenLocked = it },
                     onContinue = {
                         error = null
                         status = null
@@ -361,8 +406,13 @@ fun CryptoMakoApp() {
                         status = null
                         downloadPreview = null
                         scope.launch {
+                            val parentPath = breadcrumb.drop(1).joinToString("/") { it.first }
                             val result = withContext(Dispatchers.IO) {
-                                runCatching { session!!.downloadCleartext(node) }
+                                runCatching {
+                                    val bytes = session!!.downloadCleartext(node)
+                                    vaultLocalCache.writeDecrypted(parentPath, node, bytes)
+                                    bytes
+                                }
                             }
                             busy = false
                             result.onSuccess { bytes ->
@@ -384,11 +434,13 @@ fun CryptoMakoApp() {
                         scope.launch {
                             val result = withContext(Dispatchers.IO) {
                                 runCatching {
-                                    val node = session!!.uploadCleartextFile(
-                                        parentDirId = currentDirId,
-                                        cleartextName = uploadName.trim(),
-                                        contents = uploadBody.toByteArray(StandardCharsets.UTF_8),
-                                    )
+                                    val node = PendingUploads.track {
+                                        session!!.uploadCleartextFile(
+                                            parentDirId = currentDirId,
+                                            cleartextName = uploadName.trim(),
+                                            contents = uploadBody.toByteArray(StandardCharsets.UTF_8),
+                                        )
+                                    }
                                     Triple(node, session!!.list(currentDirId), session!!.listRecursive())
                                 }
                             }
@@ -424,6 +476,36 @@ fun CryptoMakoApp() {
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         }
     }
+
+    if (showLockEraseDialog) {
+        AlertDialog(
+            onDismissRequest = { showLockEraseDialog = false },
+            title = { Text(LeaveNoTraces.SETTING_TITLE) },
+            text = {
+                Text(
+                    buildString {
+                        appendLine(
+                            "Waits up to ${LeaveNoTraces.MANUAL_UPLOAD_WAIT_SECONDS}s for uploads, " +
+                                "then erases this vault's data on this device:",
+                        )
+                        LeaveNoTraces.ERASED_ITEMS.forEach { appendLine("• $it") }
+                        appendLine("Nothing is deleted from remote storage.")
+                    },
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showLockEraseDialog = false
+                        performLockAndErase()
+                    },
+                ) { Text("Lock and Erase") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showLockEraseDialog = false }) { Text("Cancel") }
+            },
+        )
+    }
 }
 
 @Composable
@@ -446,6 +528,8 @@ private fun SettingsPane(
     onSecretKey: (String) -> Unit,
     pathStyle: Boolean,
     onPathStyle: (Boolean) -> Unit,
+    leaveNoTracesWhenLocked: Boolean,
+    onLeaveNoTraces: (Boolean) -> Unit,
     onContinue: () -> Unit,
 ) {
     Column(
@@ -499,6 +583,18 @@ private fun SettingsPane(
                 FilterChip(selected = !pathStyle, onClick = { onPathStyle(false) }, label = { Text("virtual-hosted") })
             }
         }
+        Text("Privacy", style = MaterialTheme.typography.titleMedium)
+        FilterChip(
+            selected = leaveNoTracesWhenLocked,
+            onClick = { onLeaveNoTraces(!leaveNoTracesWhenLocked) },
+            label = { Text(LeaveNoTraces.SETTING_TITLE) },
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Text(
+            "When enabled, locking waits for uploads, then erases downloaded copies and " +
+                "vault caches from this device (off by default).",
+            style = MaterialTheme.typography.bodySmall,
+        )
         Button(onClick = onContinue, modifier = Modifier.fillMaxWidth()) { Text("Continue") }
     }
 }
