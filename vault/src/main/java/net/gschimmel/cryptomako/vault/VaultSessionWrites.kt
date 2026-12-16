@@ -93,6 +93,33 @@ internal class VaultWriteContext(
         contents: ByteArray,
         cond: PutCondition,
     ): VaultNode {
+        val baseName = cleartextName.trim()
+        validateNewName(baseName, cleartextName, parentDirId, cond)
+
+        if (cond.ifNoneMatch) {
+            val taken = session.list(parentDirId).map { it.cleartextName }.toMutableSet()
+            var n = 2
+            var attempt = ConflictNaming.uniqueNameInFolder(baseName, taken)
+            repeat(20) {
+                try {
+                    return uploadCleartextFileOnce(parentDirId, attempt, contents, PutCondition.CREATE_ONLY)
+                } catch (_: VaultException.Conflict) {
+                    taken.add(attempt)
+                    attempt = ConflictNaming.numberedName(baseName, n++)
+                }
+            }
+            throw VaultException.AlreadyExists(baseName)
+        }
+
+        return uploadCleartextFileOnce(parentDirId, baseName, contents, cond)
+    }
+
+    private fun uploadCleartextFileOnce(
+        parentDirId: String,
+        cleartextName: String,
+        contents: ByteArray,
+        cond: PutCondition,
+    ): VaultNode {
         val name = cleartextName.trim()
         validateNewName(name, cleartextName, parentDirId, cond)
 
@@ -103,7 +130,7 @@ internal class VaultWriteContext(
         }
 
         val cipherBytes = session.encryptContentPublic(contents)
-        val (ciphertextKey, displayCipherName) = resolvePutLocation(parentDirId, name, encName, cond)
+        val (ciphertextKey, displayCipherName) = resolvePutLocationForNewFile(parentDirId, name, encName)
         val etag = putFileCiphertext(parentDirId, encName, ciphertextKey, displayCipherName, cipherBytes, cond)
 
         return VaultNode(
@@ -144,7 +171,7 @@ internal class VaultWriteContext(
         val (ciphertextKey, displayCipherName) = if (existing != null) {
             existing.ciphertextKey to existing.cipherName
         } else {
-            resolvePutLocation(parentDirId, name, encName, PutCondition.NONE)
+            resolvePutLocationForNewFile(parentDirId, name, encName)
         }
 
         val etag = try {
@@ -176,18 +203,11 @@ internal class VaultWriteContext(
         // Create-only relies on putIf (If-None-Match), not a separate listing check.
     }
 
-    private fun resolvePutLocation(
+    private fun resolvePutLocationForNewFile(
         parentDirId: String,
         cleartextName: String,
         encName: String,
-        cond: PutCondition,
     ): Pair<String, String> {
-        val existing = session.list(parentDirId).firstOrNull {
-            it.cleartextName == cleartextName && it.kind == NodeKind.FILE
-        }
-        if (existing != null) {
-            return existing.ciphertextKey to existing.cipherName
-        }
         val parentPrefix = DirLayout.ciphertextDirectoryPrefix(prefix, cryptor.fileNameCryptor(), parentDirId)
         return if (encName.length > config.shorteningThreshold) {
             val short = DirLayout.shortenedName(encName)
@@ -263,12 +283,8 @@ internal class VaultWriteContext(
         if (node.parentDirId == trashId || node.dirId == trashId) {
             return node
         }
-        val taken = session.list(trashId).map { it.cleartextName }.toMutableSet()
-        var name = node.cleartextName
-        var n = 2
-        while (taken.contains(name)) {
-            name = ConflictNaming.numberedName(node.cleartextName, n++)
-        }
+        val taken = session.list(trashId).map { it.cleartextName }.toSet()
+        val name = ConflictNaming.uniqueNameInFolder(node.cleartextName, taken)
         return rename(node, trashId, name)
     }
 
