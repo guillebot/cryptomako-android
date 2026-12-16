@@ -6,6 +6,9 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.CAMERA" />
+
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
 
     <application
         android:name=".CryptoMakoApplication"
@@ -27,6 +30,16 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <activity
+            android:name=".ui.ShareVaultActivity"
+            android:exported="false"
+            android:theme="@style/Theme.CryptoMako" />
+
+        <activity
+            android:name=".ui.VaultQrScanActivity"
+            android:exported="false"
+            android:theme="@style/Theme.CryptoMako" />
 
         <service
             android:name="androidx.work.impl.foreground.SystemForegroundService"
