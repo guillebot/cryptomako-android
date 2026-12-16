@@ -10,8 +10,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
@@ -39,7 +37,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import net.gschimmel.cryptomako.s3.S3Config
 import net.gschimmel.cryptomako.s3.S3ObjectStore
-import net.gschimmel.cryptomako.settings.SettingsStore
+import net.gschimmel.cryptomako.settings.VaultProfile
+import net.gschimmel.cryptomako.settings.VaultProfilesStore
 import net.gschimmel.cryptomako.settings.VaultSettings
 import net.gschimmel.cryptomako.store.LocalFilesystemObjectStore
 import net.gschimmel.cryptomako.store.ObjectStore
@@ -54,35 +53,49 @@ import net.gschimmel.cryptomako.backup.VaultSessionHolder
 import java.io.File
 import java.nio.charset.StandardCharsets
 
-private enum class Screen { Settings, Unlock, Browser, Backup, About }
+private enum class Screen { VaultList, AddVault, Unlock, Browser, Backup, About }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CryptoMakoApp() {
     val context = LocalContext.current
-    val settingsStore = remember { SettingsStore(context) }
-    val initial = remember { settingsStore.load() }
-    val initialSecret = remember { String(settingsStore.loadSecretKey()) }
+    val profilesStore = remember { VaultProfilesStore(context) }
+    var profiles by remember { mutableStateOf(profilesStore.loadProfiles()) }
+    fun refreshProfiles() {
+        profiles = profilesStore.loadProfiles()
+    }
 
-    // If process still holds an unlocked session (e.g. after config change), keep UI in sync
-    // so Lock can destroy masterkey; do not orphan key material without a Lock affordance.
     val heldSession = remember { VaultSessionHolder.session }
     var screen by remember {
-        mutableStateOf(if (heldSession != null) Screen.Browser else Screen.Settings)
+        mutableStateOf(if (heldSession != null) Screen.Browser else Screen.VaultList)
     }
-    var storageMode by remember { mutableStateOf(initial.storageMode) }
-    var vaultPath by remember {
-        mutableStateOf(initial.localVaultPath.ifEmpty { "/Users/guille/dev/cryptomako/fixtures/vault" })
-    }
-    var endpoint by remember { mutableStateOf(initial.endpoint) }
-    var region by remember { mutableStateOf(initial.region.ifEmpty { "us-east-1" }) }
-    var bucket by remember { mutableStateOf(initial.bucket) }
-    var prefix by remember { mutableStateOf(initial.prefix) }
-    var accessKey by remember { mutableStateOf(initial.accessKey) }
-    var secretKey by remember { mutableStateOf(initialSecret) }
-    var pathStyle by remember { mutableStateOf(initial.pathStyle) }
+    var activeProfile by remember { mutableStateOf<VaultProfile?>(profiles.firstOrNull()) }
+    var storageMode by remember { mutableStateOf(VaultSettings.StorageMode.S3) }
+    var vaultPath by remember { mutableStateOf("") }
+    var endpoint by remember { mutableStateOf("") }
+    var region by remember { mutableStateOf("us-east-1") }
+    var bucket by remember { mutableStateOf("") }
+    var prefix by remember { mutableStateOf("") }
+    var accessKey by remember { mutableStateOf("") }
+    var secretKey by remember { mutableStateOf("") }
+    var pathStyle by remember { mutableStateOf(true) }
 
     var passphrase by remember { mutableStateOf("") }
+
+    fun applyProfile(profile: VaultProfile) {
+        activeProfile = profile
+        val s = profile.settings
+        storageMode = s.storageMode
+        vaultPath = s.localVaultPath
+        endpoint = s.endpoint
+        region = s.region
+        bucket = s.bucket
+        prefix = s.prefix
+        accessKey = s.accessKey
+        pathStyle = s.pathStyle
+        secretKey = String(profilesStore.loadSecretKey(profile.id))
+        passphrase = String(profilesStore.loadVaultPassword(profile.id))
+    }
     var error by remember { mutableStateOf<String?>(null) }
     var status by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -96,9 +109,10 @@ fun CryptoMakoApp() {
     var uploadBody by remember { mutableStateOf("hello from CryptoMako Android") }
     val scope = rememberCoroutineScope()
 
-    fun persistSettings() {
-        settingsStore.save(
-            VaultSettings(
+    fun persistActiveProfile() {
+        val id = activeProfile?.id ?: return
+        val updated = activeProfile!!.copy(
+            settings = VaultSettings(
                 storageMode = storageMode,
                 endpoint = endpoint.trim(),
                 region = region.trim().ifEmpty { "us-east-1" },
@@ -110,8 +124,12 @@ fun CryptoMakoApp() {
                 pathStyle = pathStyle,
             ),
         )
+        activeProfile = updated
+        val list = profilesStore.loadProfiles().map { if (it.id == id) updated else it }
+        profilesStore.saveProfiles(list)
+        refreshProfiles()
         if (secretKey.isNotEmpty()) {
-            settingsStore.saveSecretKey(secretKey.toCharArray())
+            profilesStore.saveSecretKey(id, secretKey.toCharArray())
         }
     }
 
@@ -144,7 +162,7 @@ fun CryptoMakoApp() {
         downloadPreview = null
         currentDirId = VaultSession.ROOT_DIR_ID
         breadcrumb = listOf("" to VaultSession.ROOT_DIR_ID)
-        screen = Screen.Unlock
+        screen = Screen.VaultList
         status = null
     }
 
@@ -159,7 +177,7 @@ fun CryptoMakoApp() {
         }.onFailure {
             LockVault.perform(context)
             session = null
-            screen = Screen.Unlock
+            screen = Screen.VaultList
             error = "Session restore failed"
         }
     }
@@ -173,7 +191,7 @@ fun CryptoMakoApp() {
                         TextButton(onClick = { screen = Screen.Backup }) { Text("Backup") }
                         TextButton(onClick = { screen = Screen.About }) { Text("About") }
                         TextButton(onClick = { lockVault() }) { Text("Lock") }
-                    } else if (screen == Screen.Settings || screen == Screen.Unlock) {
+                    } else if (screen != Screen.About) {
                         TextButton(onClick = { screen = Screen.About }) { Text("About") }
                     }
                 },
@@ -188,59 +206,41 @@ fun CryptoMakoApp() {
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             when (screen) {
-                Screen.Settings -> SettingsPane(
-                    storageMode = storageMode,
-                    onStorageMode = { storageMode = it },
-                    vaultPath = vaultPath,
-                    onVaultPath = { vaultPath = it },
-                    endpoint = endpoint,
-                    onEndpoint = { endpoint = it },
-                    region = region,
-                    onRegion = { region = it },
-                    bucket = bucket,
-                    onBucket = { bucket = it },
-                    prefix = prefix,
-                    onPrefix = { prefix = it },
-                    accessKey = accessKey,
-                    onAccessKey = { accessKey = it },
-                    secretKey = secretKey,
-                    onSecretKey = { secretKey = it },
-                    pathStyle = pathStyle,
-                    onPathStyle = { pathStyle = it },
-                    onContinue = {
+                Screen.VaultList -> VaultListPane(
+                    profiles = profiles,
+                    onAddVault = {
                         error = null
-                        status = null
-                        try {
-                            persistSettings()
-                            when (storageMode) {
-                                VaultSettings.StorageMode.LOCAL -> {
-                                    val dir = File(vaultPath.trim())
-                                    if (!dir.isDirectory) {
-                                        error = "Path is not a directory"; return@SettingsPane
-                                    }
-                                    if (!File(dir, "vault.cryptomator").isFile) {
-                                        error = "vault.cryptomator not found"; return@SettingsPane
-                                    }
-                                }
-                                VaultSettings.StorageMode.S3 -> {
-                                    if (!endpoint.trim().startsWith("https://")) {
-                                        error = "Endpoint must be HTTPS"; return@SettingsPane
-                                    }
-                                    if (bucket.isBlank() || accessKey.isBlank() || secretKey.isBlank()) {
-                                        error = "bucket, accessKey, and secretKey are required"
-                                        return@SettingsPane
-                                    }
-                                }
-                            }
-                            screen = Screen.Unlock
-                        } catch (e: Exception) {
-                            error = e.message ?: "Settings error"
-                        }
+                        screen = Screen.AddVault
+                    },
+                    onUnlock = { profile ->
+                        error = null
+                        applyProfile(profile)
+                        screen = Screen.Unlock
                     },
                 )
 
+                Screen.AddVault -> AddVaultPane(
+                    store = profilesStore,
+                    existingNames = profiles.map { it.name },
+                    onImportDone = { profile ->
+                        refreshProfiles()
+                        screen = Screen.VaultList
+                        status = "Imported ${profile.name}"
+                    },
+                    onManualDone = { profile, secret, password ->
+                        profilesStore.addProfile(profile)
+                        if (secret.isNotEmpty()) profilesStore.saveSecretKey(profile.id, secret)
+                        profilesStore.saveVaultPassword(profile.id, password)
+                        refreshProfiles()
+                        screen = Screen.VaultList
+                        status = "Added ${profile.name}"
+                    },
+                    onCancel = { screen = Screen.VaultList },
+                )
+
                 Screen.Unlock -> {
-                    Text("Unlock vault", style = MaterialTheme.typography.titleMedium)
+                    val name = activeProfile?.name ?: "Vault"
+                    Text("Unlock $name", style = MaterialTheme.typography.titleMedium)
                     Text(
                         if (storageMode == VaultSettings.StorageMode.LOCAL) vaultPath
                         else "$endpoint / $bucket / ${prefix.ifEmpty { "(root)" }}",
@@ -260,10 +260,40 @@ fun CryptoMakoApp() {
                             busy = true
                             error = null
                             status = null
+                            when (storageMode) {
+                                VaultSettings.StorageMode.LOCAL -> {
+                                    val dir = File(vaultPath.trim())
+                                    if (!dir.isDirectory) {
+                                        busy = false
+                                        error = "Path is not a directory"
+                                        return@Button
+                                    }
+                                    if (!File(dir, "vault.cryptomator").isFile) {
+                                        busy = false
+                                        error = "vault.cryptomator not found"
+                                        return@Button
+                                    }
+                                }
+                                VaultSettings.StorageMode.S3 -> {
+                                    if (!endpoint.trim().startsWith("https://")) {
+                                        busy = false
+                                        error = "Endpoint must be HTTPS"
+                                        return@Button
+                                    }
+                                    if (bucket.isBlank() || accessKey.isBlank() || secretKey.isBlank()) {
+                                        busy = false
+                                        error = "bucket, accessKey, and secretKey are required"
+                                        return@Button
+                                    }
+                                }
+                            }
                             scope.launch {
                                 val result = withContext(Dispatchers.IO) {
                                     runCatching {
-                                        persistSettings()
+                                        persistActiveProfile()
+                                        activeProfile?.id?.let { id ->
+                                            profilesStore.saveVaultPassword(id, passphrase.toCharArray())
+                                        }
                                         val store = buildStore()
                                         val s = VaultSession.unlock(store, passphrase, vaultPrefix())
                                         Triple(s, s.list(), s.listRecursive())
@@ -295,7 +325,7 @@ fun CryptoMakoApp() {
                         },
                         modifier = Modifier.fillMaxWidth(),
                     ) { Text(if (busy) "Unlocking…" else "Unlock") }
-                    TextButton(onClick = { screen = Screen.Settings }) { Text("Back to settings") }
+                    TextButton(onClick = { screen = Screen.VaultList }) { Text("Back to vaults") }
                 }
 
                 Screen.Browser -> BrowserPane(
@@ -376,7 +406,7 @@ fun CryptoMakoApp() {
                     AboutPane()
                     TextButton(
                         onClick = {
-                            screen = if (session != null) Screen.Browser else Screen.Settings
+                            screen = if (session != null) Screen.Browser else Screen.VaultList
                         },
                     ) { Text("Back") }
                 }
@@ -386,83 +416,6 @@ fun CryptoMakoApp() {
             status?.let { Text(it, color = MaterialTheme.colorScheme.primary) }
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         }
-    }
-}
-
-@Composable
-private fun SettingsPane(
-    storageMode: VaultSettings.StorageMode,
-    onStorageMode: (VaultSettings.StorageMode) -> Unit,
-    vaultPath: String,
-    onVaultPath: (String) -> Unit,
-    endpoint: String,
-    onEndpoint: (String) -> Unit,
-    region: String,
-    onRegion: (String) -> Unit,
-    bucket: String,
-    onBucket: (String) -> Unit,
-    prefix: String,
-    onPrefix: (String) -> Unit,
-    accessKey: String,
-    onAccessKey: (String) -> Unit,
-    secretKey: String,
-    onSecretKey: (String) -> Unit,
-    pathStyle: Boolean,
-    onPathStyle: (Boolean) -> Unit,
-    onContinue: () -> Unit,
-) {
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Text("Connection", style = MaterialTheme.typography.titleMedium)
-        Text(
-            "Local filesystem or HTTPS path-style S3 (SigV4). " +
-                "Remote writes succeed only after HTTP 2xx (fail-closed).",
-            style = MaterialTheme.typography.bodySmall,
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilterChip(
-                selected = storageMode == VaultSettings.StorageMode.LOCAL,
-                onClick = { onStorageMode(VaultSettings.StorageMode.LOCAL) },
-                label = { Text("Local") },
-            )
-            FilterChip(
-                selected = storageMode == VaultSettings.StorageMode.S3,
-                onClick = { onStorageMode(VaultSettings.StorageMode.S3) },
-                label = { Text("S3") },
-            )
-        }
-        if (storageMode == VaultSettings.StorageMode.LOCAL) {
-            OutlinedTextField(
-                value = vaultPath,
-                onValueChange = onVaultPath,
-                label = { Text("localVaultPath") },
-                modifier = Modifier.fillMaxWidth(),
-                singleLine = true,
-            )
-        } else {
-            OutlinedTextField(value = endpoint, onValueChange = onEndpoint, label = { Text("endpoint (https://…)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-            OutlinedTextField(value = region, onValueChange = onRegion, label = { Text("region") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-            OutlinedTextField(value = bucket, onValueChange = onBucket, label = { Text("bucket") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-            OutlinedTextField(value = prefix, onValueChange = onPrefix, label = { Text("prefix") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-            OutlinedTextField(value = accessKey, onValueChange = onAccessKey, label = { Text("accessKey") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-            OutlinedTextField(
-                value = secretKey,
-                onValueChange = onSecretKey,
-                label = { Text("secretKey (encrypted prefs)") },
-                visualTransformation = PasswordVisualTransformation(),
-                modifier = Modifier.fillMaxWidth(),
-                singleLine = true,
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(selected = pathStyle, onClick = { onPathStyle(true) }, label = { Text("pathStyle") })
-                FilterChip(selected = !pathStyle, onClick = { onPathStyle(false) }, label = { Text("virtual-hosted") })
-            }
-        }
-        Button(onClick = onContinue, modifier = Modifier.fillMaxWidth()) { Text("Continue") }
     }
 }
 
