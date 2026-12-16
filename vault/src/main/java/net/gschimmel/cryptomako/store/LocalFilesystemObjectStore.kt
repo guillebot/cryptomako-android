@@ -2,6 +2,8 @@ package net.gschimmel.cryptomako.store
 
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * Filesystem-backed [ObjectStore]. Used for golden fixtures and local vault paths.
@@ -9,6 +11,7 @@ import java.nio.file.Files
  */
 class LocalFilesystemObjectStore(root: File) : ObjectStore {
     private val root: File = root.canonicalFile
+    private val putLock = ReentrantLock()
 
     override fun getObject(key: String): ByteArray {
         val file = resolveFile(key)
@@ -19,7 +22,11 @@ class LocalFilesystemObjectStore(root: File) : ObjectStore {
     override fun headObject(key: String): ListedObject {
         val file = resolveFile(key)
         if (!file.isFile) throw ObjectStoreException.NotFound(key)
-        return ListedObject(key = key, size = file.length(), eTag = "local")
+        return ListedObject(
+            key = key,
+            size = file.length(),
+            eTag = ConditionalPut.localETag(file.length(), file.lastModified()),
+        )
     }
 
     override fun listImmediate(prefix: String): PrefixListing {
@@ -46,11 +53,27 @@ class LocalFilesystemObjectStore(root: File) : ObjectStore {
     }
 
     override fun putObject(key: String, data: ByteArray) {
-        val file = resolveFile(key)
-        val parent = file.parentFile
-            ?: throw ObjectStoreException.Transport("no parent for $key")
-        Files.createDirectories(parent.toPath())
-        file.writeBytes(data)
+        putLock.withLock {
+            val file = resolveFile(key)
+            val parent = file.parentFile
+                ?: throw ObjectStoreException.Transport("no parent for $key")
+            Files.createDirectories(parent.toPath())
+            file.writeBytes(data)
+        }
+    }
+
+    override fun putObjectIf(key: String, data: ByteArray, condition: PutCondition): String {
+        putLock.withLock {
+            ConditionalPut.checkByHead(this, key, condition)
+            putObject(key, data)
+            val file = resolveFile(key)
+            return ConditionalPut.localETag(file.length(), file.lastModified())
+        }
+    }
+
+    override fun copyObject(fromKey: String, toKey: String) {
+        val bytes = getObject(fromKey)
+        putObject(toKey, bytes)
     }
 
     override fun deleteObject(key: String) {

@@ -5,21 +5,20 @@ import org.cryptomator.cryptolib.api.Masterkey
 import org.cryptomator.cryptolib.common.MasterkeyFileAccess
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
+import java.time.LocalDateTime
 import java.util.Base64
 import java.util.UUID
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
-/**
- * Proves format-8 unlock, encrypt, and re-read still work after cryptolib / siv-mode upgrades.
- * Layout matches Cryptomator vault.cryptomator JWT + masterkey.cryptomator version 8.
- */
 class VaultFormat8RoundTripTest {
 
     @get:Rule
@@ -41,6 +40,8 @@ class VaultFormat8RoundTripTest {
                 cleartextName = "hello.txt",
                 contents = payload,
             )
+            assertTrue(node.cipherName.endsWith(".c9r"))
+            assertTrue(node.cipherName.contains("="))
             assertArrayEquals(payload, session.downloadCleartext(node))
         }
 
@@ -49,6 +50,95 @@ class VaultFormat8RoundTripTest {
             assertEquals(1, nodes.size)
             assertEquals("hello.txt", nodes.single().cleartextName)
             assertArrayEquals(payload, again.downloadCleartext(nodes.single()))
+        }
+    }
+
+    @Test
+    fun longNameUsesPaddedC9sAndEncryptedDirid() {
+        val vaultDir = temp.newFolder("vault")
+        val passphrase = "padded-short"
+        writeNewVaultMetadata(vaultDir, passphrase)
+        val store = LocalFilesystemObjectStore(vaultDir)
+        val longName = "n".repeat(180) + ".txt"
+        VaultSession.unlock(store, passphrase).use { session ->
+            val dir = session.createDirectory(VaultSession.ROOT_DIR_ID, "folder")
+            val childId = dir.dirId!!
+            val prefix = session.rootCipherPrefix
+            val dirid = store.getObject(
+                net.gschimmel.cryptomako.vault.DirLayout.ciphertextDirectoryPrefix(
+                    session.prefixAccessor,
+                    session.cryptorAccessor.fileNameCryptor(),
+                    childId,
+                ) + DirLayout.DIRID_FILE,
+            )
+            assertTrue("dirid.c9r should be encrypted content", dirid.size > 40)
+            val file = session.uploadCleartextFile(childId, longName, byteArrayOf(1, 2, 3))
+            assertTrue(file.cipherName.endsWith(DirLayout.SHORT_SUFFIX))
+            assertTrue(file.cipherName.contains("="))
+        }
+    }
+
+    @Test
+    fun conflictCopyNamingAndTrashMove() {
+        val vaultDir = temp.newFolder("vault")
+        writeNewVaultMetadata(vaultDir, "trash-pass")
+        val store = LocalFilesystemObjectStore(vaultDir)
+        val device = "Pixel Test"
+        val fixed = LocalDateTime.of(2026, 6, 1, 14, 30)
+
+        VaultSession.unlock(store, "trash-pass").use { session ->
+            val original = session.uploadCleartextFile(
+                VaultSession.ROOT_DIR_ID,
+                "doc.txt",
+                "v1".toByteArray(StandardCharsets.UTF_8),
+            )
+            val cp = session.saveConflictCopy(
+                VaultSession.ROOT_DIR_ID,
+                "doc.txt",
+                "v2".toByteArray(StandardCharsets.UTF_8),
+                device = device,
+                at = fixed,
+            )
+            assertTrue(cp.cleartextName.startsWith("doc (Conflict from Pixel Test 2026-06-01 1430)"))
+            session.moveToVaultTrash(original)
+            val trashId = session.trashDirId()
+            val inTrash = session.list(trashId).map { it.cleartextName }
+            assertTrue(inTrash.contains("doc.txt"))
+            session.deleteFile(session.list(trashId).first { it.cleartextName == "doc.txt" })
+            assertFalse(session.list(trashId).any { it.cleartextName == "doc.txt" })
+        }
+    }
+
+    @Test
+    fun conditionalCreateRejectsExisting() {
+        val vaultDir = temp.newFolder("vault")
+        writeNewVaultMetadata(vaultDir, "cond")
+        val store = LocalFilesystemObjectStore(vaultDir)
+        VaultSession.unlock(store, "cond").use { session ->
+            session.uploadCleartextFile(VaultSession.ROOT_DIR_ID, "x.txt", byteArrayOf(1))
+            try {
+                session.uploadCleartextFile(VaultSession.ROOT_DIR_ID, "x.txt", byteArrayOf(2))
+                assertTrue(false)
+            } catch (_: VaultException.Conflict) {
+            }
+        }
+    }
+
+    @Test
+    fun trashNameCollisionUsesNumberSuffix() {
+        val vaultDir = temp.newFolder("vault")
+        writeNewVaultMetadata(vaultDir, "col")
+        val store = LocalFilesystemObjectStore(vaultDir)
+        VaultSession.unlock(store, "col").use { session ->
+            session.createDirectory(VaultSession.ROOT_DIR_ID, "notes")
+            val notesId = session.list(VaultSession.ROOT_DIR_ID).first { it.cleartextName == "notes" }.dirId!!
+            val a = session.uploadCleartextFile(VaultSession.ROOT_DIR_ID, "dup.txt", byteArrayOf(1))
+            val b = session.uploadCleartextFile(notesId, "dup.txt", byteArrayOf(2))
+            session.moveToVaultTrash(a)
+            session.moveToVaultTrash(b)
+            val names = session.list(session.trashDirId()).map { it.cleartextName }.toSet()
+            assertTrue(names.contains("dup.txt"))
+            assertTrue(names.contains("dup 2.txt"))
         }
     }
 

@@ -257,14 +257,14 @@ class BackupEngine(
                     NodeKind.FILE, NodeKind.SYMLINK -> {
                         if (BackupOrphanPrune.isOrphanFile(childRel, localFiles)) {
                             // Remote ObjectStore ciphertext delete only — never SAF source.
-                            session.deleteFile(child)
+                            session.deleteFilePermanently(child)
                             deleted += 1
                         }
                     }
                     NodeKind.DIRECTORY -> {
                         val childDirId = child.dirId ?: continue
                         if (!BackupOrphanPrune.hasLocalUnder(childRel, localFiles)) {
-                            session.deleteDirectory(child, recursive = true)
+                            session.deleteDirectoryPermanently(child, recursive = true)
                             deleted += 1
                         } else {
                             deleted += prune(childDirId, childRel)

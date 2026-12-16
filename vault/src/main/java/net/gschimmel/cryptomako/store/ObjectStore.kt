@@ -18,6 +18,22 @@ interface ObjectStore {
     @Throws(ObjectStoreException::class)
     fun putObject(key: String, data: ByteArray)
 
+    /**
+     * Conditional PUT (S3 If-Match / If-None-Match). Returns the new ETag when known.
+     * Default throws [ObjectStoreException.Unsupported]; use [ConditionalPut.putIf] for
+     * HEAD-based fallback on local filesystem paths.
+     */
+    @Throws(ObjectStoreException::class)
+    fun putObjectIf(key: String, data: ByteArray, condition: PutCondition): String {
+        throw ObjectStoreException.Unsupported("putObjectIf")
+    }
+
+    /** Server-side or read+write copy. Optional — throws [ObjectStoreException.Unsupported]. */
+    @Throws(ObjectStoreException::class)
+    fun copyObject(fromKey: String, toKey: String) {
+        throw ObjectStoreException.Unsupported("copyObject")
+    }
+
     /** Optional; MVP may throw [ObjectStoreException.Unsupported]. */
     @Throws(ObjectStoreException::class)
     fun deleteObject(key: String)
@@ -39,4 +55,6 @@ sealed class ObjectStoreException(message: String, cause: Throwable? = null) : E
     class Transport(message: String, cause: Throwable? = null) : ObjectStoreException(message, cause)
     class UnsafeKey(val key: String) : ObjectStoreException("unsafe object key: $key")
     class Unsupported(op: String) : ObjectStoreException("unsupported operation: $op")
+    class PreconditionFailed(val key: String) :
+        ObjectStoreException("precondition failed for $key")
 }

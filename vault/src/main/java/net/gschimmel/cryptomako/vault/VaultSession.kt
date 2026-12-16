@@ -3,6 +3,7 @@ package net.gschimmel.cryptomako.vault
 import com.google.common.io.BaseEncoding
 import net.gschimmel.cryptomako.store.ObjectStore
 import net.gschimmel.cryptomako.store.ObjectStoreException
+import net.gschimmel.cryptomako.store.PutCondition
 import org.cryptomator.cryptolib.api.Cryptor
 import org.cryptomator.cryptolib.api.CryptorProvider
 import org.cryptomator.cryptolib.api.Masterkey
@@ -15,6 +16,7 @@ import java.nio.ByteBuffer
 import java.nio.channels.Channels
 import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
+import java.time.LocalDateTime
 import java.util.UUID
 
 /**
@@ -28,6 +30,15 @@ class VaultSession private constructor(
     private val masterkey: Masterkey,
     private val prefix: String,
 ) : AutoCloseable {
+
+    private val writes = VaultWriteContext(this)
+
+    internal val storeAccessor: ObjectStore get() = store
+    internal val cryptorAccessor: Cryptor get() = cryptor
+    internal val prefixAccessor: String get() = prefix
+
+    @Volatile
+    private var cachedTrashDirId: String? = null
 
     val rootCipherPrefix: String =
         DirLayout.ciphertextDirectoryPrefix(prefix, cryptor.fileNameCryptor(), ROOT_DIR_ID)
@@ -55,8 +66,25 @@ class VaultSession private constructor(
                     nodeForShortened(name, dirId, common)?.let { nodes.add(it) }
             }
         }
-        return nodes.sortedBy { it.cleartextName.lowercase() }
+        return dedupeTwins(nodes).sortedBy { it.cleartextName.lowercase() }
     }
+
+    internal fun trashDirId(): String {
+        cachedTrashDirId?.let { return it }
+        val existing = list(ROOT_DIR_ID).firstOrNull {
+            it.kind == NodeKind.DIRECTORY && it.cleartextName == TRASH_FOLDER_NAME
+        }?.dirId
+        if (existing != null) {
+            cachedTrashDirId = existing
+            return existing
+        }
+        val created = writes.createDirectory(ROOT_DIR_ID, TRASH_FOLDER_NAME, skipExistsCheck = true)
+        val id = created.dirId ?: throw VaultException.NotADirectory(TRASH_FOLDER_NAME)
+        cachedTrashDirId = id
+        return id
+    }
+
+    internal fun encryptContentPublic(cleartext: ByteArray): ByteArray = encryptContent(cleartext)
 
     /** Recursive cleartext paths like `/hello.txt`, `/notes/`, `/notes/todo.md`. */
     fun listRecursive(dirId: String = ROOT_DIR_ID, pathPrefix: String = ""): List<String> {
@@ -79,6 +107,11 @@ class VaultSession private constructor(
     private fun nodeForFileObject(name: String, parentDirId: String, key: String, size: Long): VaultNode? {
         val bare = name.removeSuffix(DirLayout.FILE_SUFFIX)
         val clear = decryptName(bare, parentDirId) ?: return null
+        val meta = try {
+            store.headObject(key)
+        } catch (_: ObjectStoreException) {
+            null
+        }
         return VaultNode(
             cleartextName = clear,
             kind = NodeKind.FILE,
@@ -86,6 +119,7 @@ class VaultSession private constructor(
             parentDirId = parentDirId,
             ciphertextKey = key,
             size = size,
+            eTag = meta?.eTag,
         )
     }
 
@@ -161,14 +195,46 @@ class VaultSession private constructor(
     }
 
     private fun decryptName(cipherBare: String, dirId: String): String? {
-        return try {
-            cryptor.fileNameCryptor().decryptFilename(
-                BaseEncoding.base64Url(),
-                cipherBare,
-                DirLayout.associatedData(dirId),
-            )
-        } catch (_: Exception) {
-            null
+        val enc = BaseEncoding.base64Url()
+        val ad = DirLayout.associatedData(dirId)
+        for (bare in listOf(cipherBare, NameEncoding.padBase64Url(cipherBare))) {
+            try {
+                return cryptor.fileNameCryptor().decryptFilename(enc, bare, ad)
+            } catch (_: Exception) {
+                // try next spelling
+            }
+        }
+        return null
+    }
+
+    private fun dedupeTwins(nodes: MutableList<VaultNode>): List<VaultNode> {
+        val index = LinkedHashMap<String, Int>()
+        val out = mutableListOf<VaultNode>()
+        for (n in nodes) {
+            val key = "${n.kind}/${n.cleartextName}"
+            val i = index[key]
+            if (i == null) {
+                index[key] = out.size
+                out.add(n)
+                continue
+            }
+            val keep = out[i]
+            val drop = n
+            val preferNew = prefersSpelling(n.cipherName, keep.cipherName)
+            val (winner, loser) = if (preferNew) drop to keep else keep to drop
+            out[i] = winner.copy(shadows = winner.shadows + loser + loser.shadows)
+        }
+        return out
+    }
+
+    /** Prefer padded encrypted spellings when both exist. */
+    private fun prefersSpelling(a: String, b: String): Boolean {
+        val aPad = a.contains('=')
+        val bPad = b.contains('=')
+        return when {
+            aPad && !bPad -> true
+            !aPad && bPad -> false
+            else -> false
         }
     }
 
@@ -209,60 +275,8 @@ class VaultSession private constructor(
         parentDirId: String,
         cleartextName: String,
         contents: ByteArray,
-    ): VaultNode {
-        val name = cleartextName.trim()
-        if (name.isEmpty() || name.contains('/')) {
-            throw VaultException.InvalidPath(cleartextName)
-        }
-        if (list(parentDirId).any { it.cleartextName == name }) {
-            throw VaultException.AlreadyExists(name)
-        }
-
-        val encName = try {
-            cryptor.fileNameCryptor().encryptFilename(
-                BaseEncoding.base64Url(),
-                name,
-                DirLayout.associatedData(parentDirId),
-            ) + DirLayout.FILE_SUFFIX
-        } catch (e: Exception) {
-            throw VaultException.Io("encrypt filename failed", e)
-        }
-
-        val parentPrefix = DirLayout.ciphertextDirectoryPrefix(prefix, cryptor.fileNameCryptor(), parentDirId)
-        val cipherBytes = try {
-            encryptContent(contents)
-        } catch (e: Exception) {
-            throw VaultException.Io("encrypt content failed", e)
-        }
-
-        val ciphertextKey: String
-        val displayCipherName: String
-        try {
-            if (encName.length > config.shorteningThreshold) {
-                val short = DirLayout.shortenedName(encName)
-                val folder = "$parentPrefix$short/"
-                ciphertextKey = folder + DirLayout.CONTENTS_FILE
-                displayCipherName = short
-                store.putObject(folder + DirLayout.NAME_FILE, encName.toByteArray(StandardCharsets.UTF_8))
-                store.putObject(ciphertextKey, cipherBytes)
-            } else {
-                ciphertextKey = parentPrefix + encName
-                displayCipherName = encName
-                store.putObject(ciphertextKey, cipherBytes)
-            }
-        } catch (e: ObjectStoreException) {
-            throw VaultException.Io("upload putObject failed for $name", e)
-        }
-
-        return VaultNode(
-            cleartextName = name,
-            kind = NodeKind.FILE,
-            cipherName = displayCipherName,
-            parentDirId = parentDirId,
-            ciphertextKey = ciphertextKey,
-            size = cipherBytes.size.toLong(),
-        )
-    }
+    ): VaultNode =
+        writes.uploadCleartextFile(parentDirId, cleartextName, contents, PutCondition.CREATE_ONLY)
 
     private fun encryptContent(cleartext: ByteArray): ByteArray {
         val out = ByteArrayOutputStream()
@@ -306,54 +320,7 @@ class VaultSession private constructor(
         parentDirId: String,
         cleartextName: String,
         skipExistsCheck: Boolean = false,
-    ): VaultNode {
-        val name = cleartextName.trim()
-        if (name.isEmpty() || name.contains('/')) {
-            throw VaultException.InvalidPath(cleartextName)
-        }
-        if (!skipExistsCheck && list(parentDirId).any { it.cleartextName == name }) {
-            throw VaultException.AlreadyExists(name)
-        }
-
-        val childDirId = UUID.randomUUID().toString()
-        val encName = try {
-            cryptor.fileNameCryptor().encryptFilename(
-                BaseEncoding.base64Url(),
-                name,
-                DirLayout.associatedData(parentDirId),
-            ) + DirLayout.FILE_SUFFIX
-        } catch (e: Exception) {
-            throw VaultException.Io("encrypt directory name failed", e)
-        }
-
-        val parentPrefix = DirLayout.ciphertextDirectoryPrefix(prefix, cryptor.fileNameCryptor(), parentDirId)
-        val shortened = encName.length > config.shorteningThreshold
-        val displayCipherName = if (shortened) DirLayout.shortenedName(encName) else encName
-        val folderKeyPrefix = "$parentPrefix$displayCipherName/"
-        val dirMarkerKey = folderKeyPrefix + DirLayout.DIR_FILE
-        val childPrefix = DirLayout.ciphertextDirectoryPrefix(prefix, cryptor.fileNameCryptor(), childDirId)
-        val dirIdKey = childPrefix + DirLayout.DIRID_FILE
-        val idData = childDirId.toByteArray(StandardCharsets.UTF_8)
-
-        try {
-            if (shortened) {
-                store.putObject(folderKeyPrefix + DirLayout.NAME_FILE, encName.toByteArray(StandardCharsets.UTF_8))
-            }
-            store.putObject(dirMarkerKey, idData)
-            store.putObject(dirIdKey, idData)
-        } catch (e: ObjectStoreException) {
-            throw VaultException.Io("createDirectory putObject failed for $name", e)
-        }
-
-        return VaultNode(
-            cleartextName = name,
-            kind = NodeKind.DIRECTORY,
-            cipherName = displayCipherName,
-            parentDirId = parentDirId,
-            dirId = childDirId,
-            ciphertextKey = dirMarkerKey,
-        )
-    }
+    ): VaultNode = writes.createDirectory(parentDirId, cleartextName, skipExistsCheck)
 
     /**
      * Ensures `/a/b/c` exists as directories; returns the dirId of the leaf.
@@ -386,69 +353,53 @@ class VaultSession private constructor(
         parentDirId: String,
         cleartextName: String,
         contents: ByteArray,
-    ): VaultNode {
-        val name = cleartextName.trim()
-        if (name.isEmpty() || name.contains('/')) {
-            throw VaultException.InvalidPath(cleartextName)
-        }
+        knownEtag: String? = null,
+    ): VaultNode = writes.createOrOverwriteFile(parentDirId, cleartextName, contents, knownEtag)
 
-        val encName = try {
-            cryptor.fileNameCryptor().encryptFilename(
-                BaseEncoding.base64Url(),
-                name,
-                DirLayout.associatedData(parentDirId),
-            ) + DirLayout.FILE_SUFFIX
-        } catch (e: Exception) {
-            throw VaultException.Io("encrypt filename failed", e)
-        }
+    fun saveConflictCopy(
+        parentDirId: String,
+        originalName: String,
+        contents: ByteArray,
+        device: String = DeviceName.forTests(),
+        at: LocalDateTime = LocalDateTime.now(),
+    ): VaultNode = writes.saveConflictCopy(parentDirId, originalName, contents, device, at)
 
-        val parentPrefix = DirLayout.ciphertextDirectoryPrefix(prefix, cryptor.fileNameCryptor(), parentDirId)
-        val cipherBytes = try {
-            encryptContent(contents)
-        } catch (e: Exception) {
-            throw VaultException.Io("encrypt content failed", e)
-        }
-
-        val ciphertextKey: String
-        val displayCipherName: String
-        try {
-            if (encName.length > config.shorteningThreshold) {
-                val short = DirLayout.shortenedName(encName)
-                val folder = "$parentPrefix$short/"
-                ciphertextKey = folder + DirLayout.CONTENTS_FILE
-                displayCipherName = short
-                store.putObject(folder + DirLayout.NAME_FILE, encName.toByteArray(StandardCharsets.UTF_8))
-                store.putObject(ciphertextKey, cipherBytes)
-            } else {
-                ciphertextKey = parentPrefix + encName
-                displayCipherName = encName
-                store.putObject(ciphertextKey, cipherBytes)
-            }
-        } catch (e: ObjectStoreException) {
-            throw VaultException.Io("upload putObject failed for $name", e)
-        }
-
-        return VaultNode(
-            cleartextName = name,
-            kind = NodeKind.FILE,
-            cipherName = displayCipherName,
-            parentDirId = parentDirId,
-            ciphertextKey = ciphertextKey,
-            size = cipherBytes.size.toLong(),
-        )
-    }
+    fun moveToVaultTrash(node: VaultNode): VaultNode = writes.moveToVaultTrash(node)
 
 
     /**
      * Delete a file’s remote ciphertext (ObjectStore only). Never touches SAF/local source.
      * Fail-closed on the primary ciphertext object; shortened `name.c9s` is best-effort.
      */
+    /** Moves into [TRASH_FOLDER_NAME]; permanent only when already in trash. */
     fun deleteFile(node: VaultNode) {
         if (node.kind != NodeKind.FILE && node.kind != NodeKind.SYMLINK) {
             throw VaultException.NotAFile(node.cleartextName)
         }
+        if (isInTrash(node)) {
+            deleteFilePermanently(node)
+            return
+        }
+        moveToVaultTrash(node)
+    }
+
+    /** Sync / rename cleanup: removes ciphertext without trash. */
+    fun deleteFilePermanently(node: VaultNode) {
+        deleteCiphertextEntry(node)
+        for (shadow in node.shadows) {
+            try {
+                deleteCiphertextEntry(shadow)
+            } catch (_: VaultException) {
+            }
+        }
+    }
+
+    internal fun deleteCiphertextEntry(node: VaultNode) {
+        if (node.kind != NodeKind.FILE && node.kind != NodeKind.SYMLINK) {
+            throw VaultException.NotAFile(node.cleartextName)
+        }
         if (node.ciphertextKey.isEmpty()) {
-            throw VaultException.Io("deleteFile missing ciphertext key for ${node.cleartextName}")
+            throw VaultException.Io("delete missing ciphertext key for ${node.cleartextName}")
         }
         try {
             if (node.cipherName.endsWith(DirLayout.SHORT_SUFFIX)) {
@@ -458,17 +409,41 @@ class VaultSession private constructor(
                 try {
                     store.deleteObject(folder + DirLayout.NAME_FILE)
                 } catch (_: ObjectStoreException.NotFound) {
-                    // optional companion
                 } catch (_: ObjectStoreException) {
-                    // best-effort name.c9s (Mac parity)
                 }
                 store.deleteObject(node.ciphertextKey)
             } else {
                 store.deleteObject(node.ciphertextKey)
             }
         } catch (e: ObjectStoreException) {
-            throw VaultException.Io("deleteFile failed for ${node.cleartextName}", e)
+            throw VaultException.Io("delete failed for ${node.cleartextName}", e)
         }
+    }
+
+    internal fun deleteOldEntry(node: VaultNode, keepingKey: String) {
+        if (node.ciphertextKey == keepingKey) return
+        try {
+            deleteCiphertextEntry(node)
+        } catch (_: VaultException) {
+        }
+        if (node.cipherName.endsWith(DirLayout.SHORT_SUFFIX)) {
+            val folder = node.ciphertextKey.substringBeforeLast('/')
+            try {
+                store.deleteObject("$folder/${DirLayout.NAME_FILE}")
+            } catch (_: ObjectStoreException) {
+            }
+        }
+    }
+
+    private fun isInTrash(node: VaultNode): Boolean {
+        val trashId = try {
+            cachedTrashDirId ?: list(ROOT_DIR_ID).firstOrNull {
+                it.cleartextName == TRASH_FOLDER_NAME && it.kind == NodeKind.DIRECTORY
+            }?.dirId
+        } catch (_: VaultException) {
+            null
+        }
+        return trashId != null && node.parentDirId == trashId
     }
 
     /**
@@ -476,6 +451,24 @@ class VaultSession private constructor(
      * Never touches SAF/local source. Fail-closed on required deletes.
      */
     fun deleteDirectory(node: VaultNode, recursive: Boolean = false) {
+        if (node.kind != NodeKind.DIRECTORY || node.dirId == null) {
+            throw VaultException.NotADirectory(node.cleartextName)
+        }
+        if (node.cleartextName == TRASH_FOLDER_NAME && node.parentDirId == ROOT_DIR_ID) {
+            throw VaultException.DirectoryNotEmpty(TRASH_FOLDER_NAME)
+        }
+        val dirId = node.dirId
+        if (!recursive && list(dirId).isNotEmpty()) {
+            throw VaultException.DirectoryNotEmpty(node.cleartextName)
+        }
+        if (isInTrash(node)) {
+            deleteDirectoryPermanently(node, recursive = true)
+            return
+        }
+        moveToVaultTrash(node)
+    }
+
+    fun deleteDirectoryPermanently(node: VaultNode, recursive: Boolean = false) {
         if (node.kind != NodeKind.DIRECTORY || node.dirId == null) {
             throw VaultException.NotADirectory(node.cleartextName)
         }
@@ -487,8 +480,8 @@ class VaultSession private constructor(
             }
             for (child in children) {
                 when (child.kind) {
-                    NodeKind.FILE, NodeKind.SYMLINK -> deleteFile(child)
-                    NodeKind.DIRECTORY -> deleteDirectory(child, recursive = true)
+                    NodeKind.FILE, NodeKind.SYMLINK -> deleteFilePermanently(child)
+                    NodeKind.DIRECTORY -> deleteDirectoryPermanently(child, recursive = true)
                 }
             }
         }
@@ -502,6 +495,12 @@ class VaultSession private constructor(
                     } catch (_: ObjectStoreException.NotFound) {
                     } catch (_: ObjectStoreException) {
                     }
+                }
+            }
+            for (shadow in node.shadows) {
+                try {
+                    deleteOldEntry(shadow, keepingKey = node.ciphertextKey)
+                } catch (_: VaultException) {
                 }
             }
             val childPrefix = DirLayout.ciphertextDirectoryPrefix(prefix, cryptor.fileNameCryptor(), dirId)
@@ -528,6 +527,7 @@ class VaultSession private constructor(
     }
 
     companion object {
+        const val TRASH_FOLDER_NAME: String = "CryptoMako Trash"
         const val ROOT_DIR_ID: String = ""
         const val REQUIRED_FORMAT: Int = 8
         private const val VAULT_CONFIG_NAME = "vault.cryptomator"

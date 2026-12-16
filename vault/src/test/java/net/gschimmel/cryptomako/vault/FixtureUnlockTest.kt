@@ -16,11 +16,14 @@ class FixtureUnlockTest {
 
     @Test
     fun unlockAndListMatchesExpectedLs() {
-        val fixtures = resolveFixturesRoot()
+        val fixtures = FixturePaths.interop("macos")?.parentFile
+            ?: System.getenv("CRYPTOMAKO_FIXTURES_DIR")?.let { File(it) }
         assumeTrue("fixtures dir missing (set CRYPTOMAKO_FIXTURES_DIR)", fixtures != null)
-        val vaultDir = File(fixtures!!, "vault")
+        val vaultDir = File(fixtures!!, "macos/vault").takeIf { it.isDirectory }
+            ?: File(fixtures, "vault")
         assumeTrue("fixtures/vault missing", vaultDir.isDirectory)
-        val passwordFile = File(fixtures, "PASSWORD")
+        val passwordFile = File(fixtures, "macos/PASSWORD.txt").takeIf { it.isFile }
+            ?: File(fixtures, "PASSWORD")
         assumeTrue("fixtures/PASSWORD missing", passwordFile.isFile)
         val expectedFile = File(fixtures, "expected-ls.txt")
         assumeTrue("fixtures/expected-ls.txt missing", expectedFile.isFile)
@@ -52,14 +55,4 @@ class FixtureUnlockTest {
         }
     }
 
-    companion object {
-        private fun resolveFixturesRoot(): File? {
-            val candidates = listOfNotNull(
-                System.getenv("CRYPTOMAKO_FIXTURES_DIR"),
-                System.getProperty("cryptomako.fixtures.dir"),
-                "/Users/guille/dev/cryptomako/fixtures",
-            ).map { File(it) }
-            return candidates.firstOrNull { it.isDirectory }
-        }
-    }
 }

@@ -18,4 +18,7 @@ data class VaultNode(
     val dirId: String? = null,
     val ciphertextKey: String = "",
     val size: Long? = null,
+    val eTag: String? = null,
+    /** Older duplicate encrypted spellings (padded vs unpadded). */
+    val shadows: List<VaultNode> = emptyList(),
 )
