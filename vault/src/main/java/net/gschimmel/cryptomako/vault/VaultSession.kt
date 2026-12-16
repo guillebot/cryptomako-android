@@ -367,6 +367,10 @@ class VaultSession private constructor(
 
     fun moveToVaultTrash(node: VaultNode): VaultNode = writes.moveToVaultTrash(node)
 
+    /** Rename or move a file, symlink, or directory (folder renames move only the `dir.c9r` marker). */
+    fun rename(node: VaultNode, newParentDirId: String, newName: String): VaultNode =
+        writes.rename(node, newParentDirId, newName)
+
 
     /**
      * Delete a file’s remote ciphertext (ObjectStore only). Never touches SAF/local source.

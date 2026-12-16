@@ -44,8 +44,10 @@ internal class VaultWriteContext(
         if (name.isEmpty() || name.contains('/')) {
             throw VaultException.InvalidPath(cleartextName)
         }
-        if (!skipExistsCheck && session.list(parentDirId).any { it.cleartextName == name }) {
-            throw VaultException.AlreadyExists(name)
+        if (!skipExistsCheck) {
+            session.list(parentDirId).firstOrNull {
+                it.cleartextName == name && it.kind == NodeKind.DIRECTORY
+            }?.let { return it }
         }
 
         val encName = try {
@@ -65,16 +67,21 @@ internal class VaultWriteContext(
         val dirIdKey = childPrefix + DirLayout.DIRID_FILE
         val encryptedDirId = encryptDirIdBackup(childDirId)
 
-        try {
+        val effectiveDirId = try {
             if (shortened) {
-                put(folderKeyPrefix + DirLayout.NAME_FILE, encName.toByteArray(StandardCharsets.UTF_8))
+                putCreateOrIgnore(folderKeyPrefix + DirLayout.NAME_FILE, encName.toByteArray(StandardCharsets.UTF_8))
             }
-            put(dirMarkerKey, idData)
-            put(dirIdKey, encryptedDirId)
+            adoptOrCreateDirMarker(dirMarkerKey, idData, childDirId)
         } catch (e: VaultException) {
             throw e
         } catch (e: ObjectStoreException) {
             throw VaultException.Io("createDirectory putObject failed for $name", e)
+        }
+
+        try {
+            store.headObject(dirIdKey)
+        } catch (_: ObjectStoreException.NotFound) {
+            put(dirIdKey, encryptDirIdBackup(effectiveDirId))
         }
 
         return VaultNode(
@@ -82,9 +89,32 @@ internal class VaultWriteContext(
             kind = NodeKind.DIRECTORY,
             cipherName = displayCipherName,
             parentDirId = parentDirId,
-            dirId = childDirId,
+            dirId = effectiveDirId,
             ciphertextKey = dirMarkerKey,
         )
+    }
+
+    /** If `dir.c9r` already exists (race or orphaned marker), reuse its dir id instead of overwriting. */
+    private fun adoptOrCreateDirMarker(dirMarkerKey: String, newIdData: ByteArray, fallbackDirId: String): String {
+        return try {
+            put(dirMarkerKey, newIdData, PutCondition.CREATE_ONLY)
+            fallbackDirId
+        } catch (_: VaultException.Conflict) {
+            val existing = store.getObject(dirMarkerKey)
+            val adopted = String(existing, StandardCharsets.UTF_8).trim()
+            if (adopted.isEmpty()) {
+                throw VaultException.Io("existing dir marker empty at $dirMarkerKey")
+            }
+            adopted
+        }
+    }
+
+    private fun putCreateOrIgnore(key: String, data: ByteArray) {
+        try {
+            put(key, data, PutCondition.CREATE_ONLY)
+        } catch (_: VaultException.Conflict) {
+            // Another writer (or a previous partial create) already stored the long name.
+        }
     }
 
     fun uploadCleartextFile(
