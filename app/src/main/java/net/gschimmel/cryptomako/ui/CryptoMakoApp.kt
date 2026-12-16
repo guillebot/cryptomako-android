@@ -51,6 +51,7 @@ import net.gschimmel.cryptomako.backup.BackupPreferences
 import net.gschimmel.cryptomako.backup.BackupWorker
 import net.gschimmel.cryptomako.backup.LockVault
 import net.gschimmel.cryptomako.backup.VaultSessionHolder
+import net.gschimmel.cryptomako.remote.RemoteChangeWatcher
 import java.io.File
 import java.nio.charset.StandardCharsets
 
@@ -94,6 +95,7 @@ fun CryptoMakoApp() {
     var downloadPreview by remember { mutableStateOf<String?>(null) }
     var uploadName by remember { mutableStateOf("android-upload.txt") }
     var uploadBody by remember { mutableStateOf("hello from CryptoMako Android") }
+    var remoteChanged by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
     fun persistSettings() {
@@ -136,6 +138,8 @@ fun CryptoMakoApp() {
     fun lockVault() {
         // High parity: cancel Backup Sync WorkManager first, then tear down in-process session.
         // EncryptedSharedPreferences / Keystore stay untouched (Forget credentials deferred).
+        RemoteChangeWatcher.onVaultLocked()
+        remoteChanged = false
         LockVault.perform(context)
         session = null
         nodes = emptyList()
@@ -148,8 +152,20 @@ fun CryptoMakoApp() {
         status = null
     }
 
+    LaunchedEffect(session) {
+        if (session != null) {
+            while (true) {
+                remoteChanged = RemoteChangeWatcher.remoteChanged
+                kotlinx.coroutines.delay(2_000)
+            }
+        } else {
+            remoteChanged = false
+        }
+    }
+
     LaunchedEffect(heldSession) {
         val s = heldSession ?: return@LaunchedEffect
+        RemoteChangeWatcher.onVaultUnlocked(s)
         val result = withContext(Dispatchers.IO) {
             runCatching { s.list() to s.listRecursive() }
         }
@@ -282,6 +298,7 @@ fun CryptoMakoApp() {
                                     currentDirId = VaultSession.ROOT_DIR_ID
                                     breadcrumb = listOf("" to VaultSession.ROOT_DIR_ID)
                                     passphrase = ""
+                                    RemoteChangeWatcher.onVaultUnlocked(s)
                                     screen = Screen.Browser
                                 }.onFailure { e ->
                                     error = when (e) {
@@ -307,6 +324,26 @@ fun CryptoMakoApp() {
                     uploadName = uploadName,
                     uploadBody = uploadBody,
                     busy = busy,
+                    remoteChanged = remoteChanged,
+                    onRefreshListing = {
+                        val s = session ?: return@BrowserPane
+                        busy = true
+                        scope.launch {
+                            val result = withContext(Dispatchers.IO) {
+                                runCatching { s.list(currentDirId) to s.listRecursive() }
+                            }
+                            busy = false
+                            result.onSuccess { (root, all) ->
+                                nodes = root
+                                recursivePaths = all
+                                RemoteChangeWatcher.acknowledgeRefresh(s)
+                                remoteChanged = false
+                                status = "Listing refreshed"
+                            }.onFailure { e ->
+                                error = e.message ?: "Refresh failed"
+                            }
+                        }
+                    },
                     onBreadcrumb = { index, id ->
                         currentDirId = id
                         breadcrumb = breadcrumb.take(index + 1)
@@ -476,6 +513,8 @@ private fun BrowserPane(
     uploadName: String,
     uploadBody: String,
     busy: Boolean,
+    remoteChanged: Boolean,
+    onRefreshListing: () -> Unit,
     onBreadcrumb: (Int, String) -> Unit,
     onOpenDir: (VaultNode) -> Unit,
     onDownload: (VaultNode) -> Unit,
@@ -487,6 +526,23 @@ private fun BrowserPane(
         "Format ${session?.config?.format} · ${session?.config?.cipherCombo}",
         style = MaterialTheme.typography.bodySmall,
     )
+    if (remoteChanged) {
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                Modifier.padding(12.dp).fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    "Remote changed — refresh listing",
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = onRefreshListing, enabled = !busy) {
+                    Text("Refresh")
+                }
+            }
+        }
+    }
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         breadcrumb.forEachIndexed { index, (name, id) ->
             val label = if (index == 0) "/" else name
