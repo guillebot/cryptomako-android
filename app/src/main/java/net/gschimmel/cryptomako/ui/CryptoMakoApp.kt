@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
@@ -37,6 +38,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import net.gschimmel.cryptomako.s3.S3Config
 import net.gschimmel.cryptomako.s3.S3ObjectStore
+import net.gschimmel.cryptomako.security.LockWithLeaveNoTraces
+import net.gschimmel.cryptomako.security.PendingUploads
+import net.gschimmel.cryptomako.security.VaultLocalCache
+import net.gschimmel.cryptomako.settings.LeaveNoTraces
+import net.gschimmel.cryptomako.settings.VaultIdentity
 import net.gschimmel.cryptomako.settings.VaultProfile
 import net.gschimmel.cryptomako.settings.VaultProfilesStore
 import net.gschimmel.cryptomako.settings.VaultSettings
@@ -50,6 +56,7 @@ import net.gschimmel.cryptomako.backup.BackupPreferences
 import net.gschimmel.cryptomako.backup.BackupWorker
 import net.gschimmel.cryptomako.backup.LockVault
 import net.gschimmel.cryptomako.backup.VaultSessionHolder
+import net.gschimmel.cryptomako.remote.RemoteChangeWatcher
 import java.io.File
 import java.nio.charset.StandardCharsets
 
@@ -79,6 +86,8 @@ fun CryptoMakoApp() {
     var accessKey by remember { mutableStateOf("") }
     var secretKey by remember { mutableStateOf("") }
     var pathStyle by remember { mutableStateOf(true) }
+    var leaveNoTracesWhenLocked by remember { mutableStateOf(false) }
+    var showLockEraseDialog by remember { mutableStateOf(false) }
 
     var passphrase by remember { mutableStateOf("") }
 
@@ -93,6 +102,7 @@ fun CryptoMakoApp() {
         prefix = s.prefix
         accessKey = s.accessKey
         pathStyle = s.pathStyle
+        leaveNoTracesWhenLocked = s.leaveNoTracesWhenLocked
         secretKey = String(profilesStore.loadSecretKey(profile.id))
         passphrase = String(profilesStore.loadVaultPassword(profile.id))
     }
@@ -107,23 +117,37 @@ fun CryptoMakoApp() {
     var downloadPreview by remember { mutableStateOf<String?>(null) }
     var uploadName by remember { mutableStateOf("android-upload.txt") }
     var uploadBody by remember { mutableStateOf("hello from CryptoMako Android") }
+    var remoteChanged by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+
+    fun connectionSettings(): VaultSettings = VaultSettings(
+        storageMode = storageMode,
+        endpoint = endpoint.trim(),
+        region = region.trim().ifEmpty { "us-east-1" },
+        bucket = bucket.trim(),
+        prefix = prefix.trim(),
+        accessKey = accessKey.trim(),
+        localVaultPath = vaultPath.trim(),
+        autoReconnect = false,
+        pathStyle = pathStyle,
+        leaveNoTracesWhenLocked = leaveNoTracesWhenLocked,
+    )
+
+    val vaultKey = remember(
+        activeProfile?.id,
+        storageMode,
+        vaultPath,
+        endpoint,
+        bucket,
+        prefix,
+        leaveNoTracesWhenLocked,
+    ) { VaultIdentity.key(connectionSettings()) }
+
+    val vaultLocalCache = remember(vaultKey) { VaultLocalCache(context, vaultKey) }
 
     fun persistActiveProfile() {
         val id = activeProfile?.id ?: return
-        val updated = activeProfile!!.copy(
-            settings = VaultSettings(
-                storageMode = storageMode,
-                endpoint = endpoint.trim(),
-                region = region.trim().ifEmpty { "us-east-1" },
-                bucket = bucket.trim(),
-                prefix = prefix.trim(),
-                accessKey = accessKey.trim(),
-                localVaultPath = vaultPath.trim(),
-                autoReconnect = false,
-                pathStyle = pathStyle,
-            ),
-        )
+        val updated = activeProfile!!.copy(settings = connectionSettings())
         activeProfile = updated
         val list = profilesStore.loadProfiles().map { if (it.id == id) updated else it }
         profilesStore.saveProfiles(list)
@@ -151,10 +175,7 @@ fun CryptoMakoApp() {
     fun vaultPrefix(): String =
         if (storageMode == VaultSettings.StorageMode.S3) prefix.trim() else ""
 
-    fun lockVault() {
-        // High parity: cancel Backup Sync WorkManager first, then tear down in-process session.
-        // EncryptedSharedPreferences / Keystore stay untouched (Forget credentials deferred).
-        LockVault.perform(context)
+    fun clearSessionUi() {
         session = null
         nodes = emptyList()
         recursivePaths = emptyList()
@@ -164,10 +185,50 @@ fun CryptoMakoApp() {
         breadcrumb = listOf("" to VaultSession.ROOT_DIR_ID)
         screen = Screen.VaultList
         status = null
+        remoteChanged = false
+    }
+
+    fun lockVault() {
+        RemoteChangeWatcher.onVaultLocked()
+        LockVault.perform(context)
+        clearSessionUi()
+    }
+
+    fun performLockAndErase() {
+        busy = true
+        scope.launch {
+            LockWithLeaveNoTraces.waitForPendingUploads()
+            withContext(Dispatchers.IO) {
+                LockWithLeaveNoTraces.lockAndErase(context, vaultKey)
+            }
+            busy = false
+            clearSessionUi()
+            status = "Vault locked and local copies erased"
+        }
+    }
+
+    fun requestLock() {
+        if (leaveNoTracesWhenLocked && session != null) {
+            showLockEraseDialog = true
+        } else {
+            lockVault()
+        }
+    }
+
+    LaunchedEffect(session) {
+        if (session != null) {
+            while (true) {
+                remoteChanged = RemoteChangeWatcher.remoteChanged
+                kotlinx.coroutines.delay(2_000)
+            }
+        } else {
+            remoteChanged = false
+        }
     }
 
     LaunchedEffect(heldSession) {
         val s = heldSession ?: return@LaunchedEffect
+        RemoteChangeWatcher.onVaultUnlocked(s)
         val result = withContext(Dispatchers.IO) {
             runCatching { s.list() to s.listRecursive() }
         }
@@ -190,7 +251,7 @@ fun CryptoMakoApp() {
                     if (session != null) {
                         TextButton(onClick = { screen = Screen.Backup }) { Text("Backup") }
                         TextButton(onClick = { screen = Screen.About }) { Text("About") }
-                        TextButton(onClick = { lockVault() }) { Text("Lock") }
+                        TextButton(onClick = { requestLock() }) { Text("Lock") }
                     } else if (screen != Screen.About) {
                         TextButton(onClick = { screen = Screen.About }) { Text("About") }
                     }
@@ -254,6 +315,17 @@ fun CryptoMakoApp() {
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
                     )
+                    FilterChip(
+                        selected = leaveNoTracesWhenLocked,
+                        onClick = { leaveNoTracesWhenLocked = !leaveNoTracesWhenLocked },
+                        label = { Text(LeaveNoTraces.SETTING_TITLE) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text(
+                        "When enabled, Lock and Erase waits for uploads, then wipes this vault's " +
+                            "data on this device (off by default).",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                     Button(
                         enabled = !busy && passphrase.isNotEmpty(),
                         onClick = {
@@ -312,6 +384,7 @@ fun CryptoMakoApp() {
                                     currentDirId = VaultSession.ROOT_DIR_ID
                                     breadcrumb = listOf("" to VaultSession.ROOT_DIR_ID)
                                     passphrase = ""
+                                    RemoteChangeWatcher.onVaultUnlocked(s)
                                     screen = Screen.Browser
                                 }.onFailure { e ->
                                     error = when (e) {
@@ -337,6 +410,26 @@ fun CryptoMakoApp() {
                     uploadName = uploadName,
                     uploadBody = uploadBody,
                     busy = busy,
+                    remoteChanged = remoteChanged,
+                    onRefreshListing = {
+                        val s = session ?: return@BrowserPane
+                        busy = true
+                        scope.launch {
+                            val result = withContext(Dispatchers.IO) {
+                                runCatching { s.list(currentDirId) to s.listRecursive() }
+                            }
+                            busy = false
+                            result.onSuccess { (root, all) ->
+                                nodes = root
+                                recursivePaths = all
+                                RemoteChangeWatcher.acknowledgeRefresh(s)
+                                remoteChanged = false
+                                status = "Listing refreshed"
+                            }.onFailure { e ->
+                                error = e.message ?: "Refresh failed"
+                            }
+                        }
+                    },
                     onBreadcrumb = { index, id ->
                         currentDirId = id
                         breadcrumb = breadcrumb.take(index + 1)
@@ -354,8 +447,13 @@ fun CryptoMakoApp() {
                         status = null
                         downloadPreview = null
                         scope.launch {
+                            val parentPath = breadcrumb.drop(1).joinToString("/") { it.first }
                             val result = withContext(Dispatchers.IO) {
-                                runCatching { session!!.downloadCleartext(node) }
+                                runCatching {
+                                    val bytes = session!!.downloadCleartext(node)
+                                    vaultLocalCache.writeDecrypted(parentPath, node, bytes)
+                                    bytes
+                                }
                             }
                             busy = false
                             result.onSuccess { bytes ->
@@ -377,11 +475,13 @@ fun CryptoMakoApp() {
                         scope.launch {
                             val result = withContext(Dispatchers.IO) {
                                 runCatching {
-                                    val node = session!!.uploadCleartextFile(
-                                        parentDirId = currentDirId,
-                                        cleartextName = uploadName.trim(),
-                                        contents = uploadBody.toByteArray(StandardCharsets.UTF_8),
-                                    )
+                                    val node = PendingUploads.track {
+                                        session!!.uploadCleartextFile(
+                                            parentDirId = currentDirId,
+                                            cleartextName = uploadName.trim(),
+                                            contents = uploadBody.toByteArray(StandardCharsets.UTF_8),
+                                        )
+                                    }
                                     Triple(node, session!!.list(currentDirId), session!!.listRecursive())
                                 }
                             }
@@ -417,6 +517,36 @@ fun CryptoMakoApp() {
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         }
     }
+
+    if (showLockEraseDialog) {
+        AlertDialog(
+            onDismissRequest = { showLockEraseDialog = false },
+            title = { Text(LeaveNoTraces.SETTING_TITLE) },
+            text = {
+                Text(
+                    buildString {
+                        appendLine(
+                            "Waits up to ${LeaveNoTraces.MANUAL_UPLOAD_WAIT_SECONDS}s for uploads, " +
+                                "then erases this vault's data on this device:",
+                        )
+                        LeaveNoTraces.ERASED_ITEMS.forEach { appendLine("• $it") }
+                        appendLine("Nothing is deleted from remote storage.")
+                    },
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showLockEraseDialog = false
+                        performLockAndErase()
+                    },
+                ) { Text("Lock and Erase") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showLockEraseDialog = false }) { Text("Cancel") }
+            },
+        )
+    }
 }
 
 @Composable
@@ -429,6 +559,8 @@ private fun BrowserPane(
     uploadName: String,
     uploadBody: String,
     busy: Boolean,
+    remoteChanged: Boolean,
+    onRefreshListing: () -> Unit,
     onBreadcrumb: (Int, String) -> Unit,
     onOpenDir: (VaultNode) -> Unit,
     onDownload: (VaultNode) -> Unit,
@@ -440,6 +572,23 @@ private fun BrowserPane(
         "Format ${session?.config?.format} · ${session?.config?.cipherCombo}",
         style = MaterialTheme.typography.bodySmall,
     )
+    if (remoteChanged) {
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                Modifier.padding(12.dp).fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    "Remote changed — refresh listing",
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = onRefreshListing, enabled = !busy) {
+                    Text("Refresh")
+                }
+            }
+        }
+    }
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         breadcrumb.forEachIndexed { index, (name, id) ->
             val label = if (index == 0) "/" else name

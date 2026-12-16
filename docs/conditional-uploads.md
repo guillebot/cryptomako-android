@@ -4,7 +4,7 @@ CryptoMako Android uses S3-style preconditions on vault ciphertext writes:
 
 | Operation | Precondition |
 |-----------|----------------|
-| New file (`uploadCleartextFile`) | `If-None-Match: *` |
+| New file (`uploadCleartextFile`) | `If-None-Match: *` on a free name (`name`, or `name 2.ext`, … when taken) |
 | Overwrite (`createOrOverwriteFile`) | `If-Match` on the ETag from the last read / listing |
 | Conflict copy | `If-None-Match: *` on the generated name |
 

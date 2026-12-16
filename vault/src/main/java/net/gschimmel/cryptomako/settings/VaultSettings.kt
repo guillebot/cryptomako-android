@@ -17,6 +17,8 @@ data class VaultSettings(
     val localVaultPath: String = "",
     val autoReconnect: Boolean = false,
     val pathStyle: Boolean = true,
+    /** macOS/iOS key `removeFromMacWhenLocked` — full local wipe on lock when true. */
+    val leaveNoTracesWhenLocked: Boolean = false,
 ) {
     enum class StorageMode { LOCAL, S3 }
 
@@ -47,6 +49,9 @@ data class VaultSettings(
         if (localVaultPath.isNotEmpty()) put("localVaultPath", localVaultPath)
         put("autoReconnect", autoReconnect)
         put("pathStyle", pathStyle)
+        if (leaveNoTracesWhenLocked) {
+            put(LeaveNoTraces.SETTINGS_JSON_KEY, true)
+        }
     }
 
     companion object {
@@ -71,7 +76,23 @@ data class VaultSettings(
                 localVaultPath = localPath,
                 autoReconnect = map["autoReconnect"] as? Boolean ?: false,
                 pathStyle = map["pathStyle"] as? Boolean ?: true,
+                leaveNoTracesWhenLocked = map[LeaveNoTraces.SETTINGS_JSON_KEY] as? Boolean
+                    ?: map["leaveNoTracesWhenLocked"] as? Boolean
+                    ?: false,
             )
         }
     }
+}
+
+/** Per-vault “Leave no traces when locked” (parity with CryptoMakoShared). */
+object LeaveNoTraces {
+    const val SETTING_TITLE = "Leave no traces when locked"
+    const val SETTINGS_JSON_KEY = "removeFromMacWhenLocked"
+    const val MANUAL_UPLOAD_WAIT_SECONDS = 45
+
+    val ERASED_ITEMS = listOf(
+        "Downloaded copies of this vault's files",
+        "Cached decrypted metadata and directory listings",
+        "Temporary encryption and download files for this vault",
+    )
 }

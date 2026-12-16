@@ -110,17 +110,31 @@ class VaultFormat8RoundTripTest {
     }
 
     @Test
-    fun conditionalCreateRejectsExisting() {
+    fun uploadUsesNumberedNameWhenTaken() {
         val vaultDir = temp.newFolder("vault")
         writeNewVaultMetadata(vaultDir, "cond")
         val store = LocalFilesystemObjectStore(vaultDir)
         VaultSession.unlock(store, "cond").use { session ->
-            session.uploadCleartextFile(VaultSession.ROOT_DIR_ID, "x.txt", byteArrayOf(1))
-            try {
-                session.uploadCleartextFile(VaultSession.ROOT_DIR_ID, "x.txt", byteArrayOf(2))
-                assertTrue(false)
-            } catch (_: VaultException.Conflict) {
-            }
+            val first = session.uploadCleartextFile(VaultSession.ROOT_DIR_ID, "x.txt", byteArrayOf(1))
+            assertEquals("x.txt", first.cleartextName)
+            val second = session.uploadCleartextFile(VaultSession.ROOT_DIR_ID, "x.txt", byteArrayOf(2))
+            assertEquals("x 2.txt", second.cleartextName)
+            assertArrayEquals(byteArrayOf(1), session.downloadCleartext(first))
+            assertArrayEquals(byteArrayOf(2), session.downloadCleartext(second))
+        }
+    }
+
+    @Test
+    fun uploadCollisionRetriesOnPreconditionRace() {
+        val vaultDir = temp.newFolder("vault")
+        writeNewVaultMetadata(vaultDir, "race")
+        val store = LocalFilesystemObjectStore(vaultDir)
+        VaultSession.unlock(store, "race").use { session ->
+            session.uploadCleartextFile(VaultSession.ROOT_DIR_ID, "race.txt", byteArrayOf(1))
+            session.uploadCleartextFile(VaultSession.ROOT_DIR_ID, "race.txt", byteArrayOf(2))
+            val names = session.list(VaultSession.ROOT_DIR_ID).map { it.cleartextName }.toSet()
+            assertTrue(names.contains("race.txt"))
+            assertTrue(names.contains("race 2.txt"))
         }
     }
 
