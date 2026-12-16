@@ -4,6 +4,7 @@ import com.google.common.io.BaseEncoding
 import net.gschimmel.cryptomako.store.ObjectStore
 import net.gschimmel.cryptomako.store.ObjectStoreException
 import net.gschimmel.cryptomako.store.PutCondition
+import net.gschimmel.cryptomako.vault.remote.RemoteChangeDiff
 import org.cryptomator.cryptolib.api.Cryptor
 import org.cryptomator.cryptolib.api.CryptorProvider
 import org.cryptomator.cryptolib.api.Masterkey
@@ -511,6 +512,52 @@ class VaultSession private constructor(
         } catch (e: ObjectStoreException) {
             throw VaultException.Io("deleteDirectory failed for ${node.cleartextName}", e)
         }
+    }
+
+    /**
+     * Read-only fingerprint of `vault.cryptomator` (ETag|size) for connectivity probes.
+     */
+    fun vaultMetadataFingerprint(): String {
+        val head = store.headObject(prefix + VAULT_CONFIG_NAME)
+        return "${head.eTag ?: ""}|${head.size}"
+    }
+
+    /**
+     * Stable digest of remote listing state (metadata + recursive cleartext paths with versions).
+     */
+    fun remoteListingFingerprint(): String {
+        val lines = mutableListOf("meta=${vaultMetadataFingerprint()}")
+        fun walk(dirId: String, pathPrefix: String) {
+            for (node in list(dirId)) {
+                val path = if (pathPrefix.isEmpty()) {
+                    "/${node.cleartextName}"
+                } else {
+                    "$pathPrefix/${node.cleartextName}"
+                }
+                when (node.kind) {
+                    NodeKind.DIRECTORY -> {
+                        lines.add(
+                            "$path=${RemoteChangeDiff.directoryVersion(node.cleartextName)}",
+                        )
+                        node.dirId?.let { walk(it, path) }
+                    }
+                    NodeKind.FILE -> {
+                        lines.add(
+                            "$path=${
+                                RemoteChangeDiff.fileVersion(
+                                    node.cleartextName,
+                                    node.eTag,
+                                    node.size,
+                                )
+                            }",
+                        )
+                    }
+                    NodeKind.SYMLINK -> {}
+                }
+            }
+        }
+        walk(ROOT_DIR_ID, "")
+        return lines.sorted().joinToString("\n")
     }
 
     @Volatile
