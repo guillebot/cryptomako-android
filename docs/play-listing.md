@@ -14,6 +14,7 @@ Status: **placeholder** — no Play Console upload in this iteration.
 | Category | Productivity |
 | License | AGPL-3.0 (must disclose source; see About in-app) |
 | Privacy policy URL | https://guillebot.github.io/cryptomako-android/privacy.html |
+| Product overview | https://guillebot.github.io/cryptomako-android/ |
 
 ## Full description (draft)
 
