@@ -18,4 +18,14 @@ object FixturePaths {
         val candidate = File(root, "PASSWORD.txt")
         return candidate.takeIf { it.isFile }
     }
+
+    /** Monorepo `fixtures/vault-share/v1.json` (see docs/vault-share-format.md). */
+    fun vaultShareVectorsJson(): File? {
+        val roots = listOfNotNull(
+            System.getenv("CRYPTOMAKO_FIXTURES_DIR")?.let { File(it, "vault-share/v1.json") },
+            System.getProperty("cryptomako.fixtures.dir")?.let { File(it, "vault-share/v1.json") },
+            File("/tmp/cryptomako/fixtures/vault-share/v1.json"),
+        )
+        return roots.firstOrNull { it.isFile }
+    }
 }

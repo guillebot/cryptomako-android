@@ -40,12 +40,15 @@ class VaultShareCodecTest {
     @Test
     fun defaultsForMissingOptionalFields() {
         val inner =
-            """{"v":1,"name":"X","endpoint":"https://h","bucket":"b","accessKeyId":"a","secretAccessKey":"s","vaultPassword":"p"}"""
+            """{"v":1,"name":"X","endpoint":"https://h","bucket":"b"}"""
         val b64 = Base64.getUrlEncoder().withoutPadding().encodeToString(inner.toByteArray())
         val decoded = VaultShareCodec.decode(VaultShareCodec.URI_PREFIX + b64)
         assertEquals(VaultShareDefaults.REGION, decoded.region)
         assertEquals(VaultShareDefaults.PREFIX, decoded.prefix)
         assertEquals(VaultShareDefaults.PATH_STYLE, decoded.pathStyle)
+        assertEquals("", decoded.accessKeyId)
+        assertEquals("", decoded.secretAccessKey)
+        assertEquals("", decoded.vaultPassword)
     }
 
     @Test
@@ -91,26 +94,36 @@ class VaultShareCodecTest {
         assertEquals("New 3", UniqueVaultName.allocate("New", listOf("New", "New 2")))
     }
 
-    /**
-     * Fixed payload matching the macOS / iOS field order and base64url-no-pad encoding rules.
-     * Update this string if the cross-platform contract changes.
-     */
     @Test
-    fun crossPlatformGoldenVector() {
-        val golden =
-            "cryptomako-vault:1:eyJ2IjoxLCJuYW1lIjoiSW50ZXJvcCBUZXN0IiwiZW5kcG9pbnQiOiJodHRwczovL3MzLmV4YW1wbGUuY29tIiwicmVnaW9uIjoiZXUtd2VzdC0xIiwiYnVja2V0IjoicGhvdG9zIiwicHJlZml4IjoidmF1bHRzL3Rlc3QvIiwicGF0aFN0eWxlIjp0cnVlLCJhY2Nlc3NLZXlJZCI6IkFLSUFJT1NUT0RFTk43RVhBTVBMRSIsInNlY3JldEFjY2Vzc0tleSI6IndKYWxyWFV0bkZFTUkvSzdNREVORy9iUHhSZmlDWUVYQU1QTEVLRVkiLCJ2YXVsdFBhc3N3b3JkIjoidGVzdC1wYXNzcGhyYXNlLWludGVyb3AifQ"
-        val expected = VaultSharePayload(
-            name = "Interop Test",
-            endpoint = "https://s3.example.com",
-            region = "eu-west-1",
-            bucket = "photos",
-            prefix = "vaults/test/",
-            pathStyle = true,
-            accessKeyId = "AKIAIOSTODENN7EXAMPLE",
-            secretAccessKey = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-            vaultPassword = "test-passphrase-interop",
-        )
-        assertEquals(golden, VaultShareCodec.encode(expected))
-        assertEquals(expected, VaultShareCodec.decode(golden))
+    fun rejectsEmptyPayloadAfterPrefix() {
+        try {
+            VaultShareCodec.decode(VaultShareCodec.URI_PREFIX)
+            error("expected failure")
+        } catch (e: VaultShareException) {
+            assertTrue(e.message!!.contains("payload"))
+        }
     }
+
+    @Test
+    fun rejectsInvalidBase64Payload() {
+        try {
+            VaultShareCodec.decode(VaultShareCodec.URI_PREFIX + "%%%not-base64%%%")
+            error("expected failure")
+        } catch (e: VaultShareException) {
+            assertTrue(e.message!!.contains("base64"))
+        }
+    }
+
+    @Test
+    fun rejectsNonObjectJsonPayload() {
+        val b64 = java.util.Base64.getUrlEncoder().withoutPadding()
+            .encodeToString("[]".toByteArray())
+        try {
+            VaultShareCodec.decode(VaultShareCodec.URI_PREFIX + b64)
+            error("expected failure")
+        } catch (e: VaultShareException) {
+            assertTrue(e.message!!.contains("JSON object"))
+        }
+    }
+
 }

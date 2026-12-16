@@ -54,11 +54,9 @@ object VaultShareCodec {
         val name = stringField(obj, "name") ?: throw VaultShareException("Missing vault name")
         val endpoint = stringField(obj, "endpoint") ?: throw VaultShareException("Missing endpoint")
         val bucket = stringField(obj, "bucket") ?: throw VaultShareException("Missing bucket")
-        val accessKeyId = stringField(obj, "accessKeyId") ?: throw VaultShareException("Missing access key id")
-        val secretAccessKey =
-            stringField(obj, "secretAccessKey") ?: throw VaultShareException("Missing secret access key")
-        val vaultPassword =
-            stringField(obj, "vaultPassword") ?: throw VaultShareException("Missing vault password")
+        val accessKeyId = stringField(obj, "accessKeyId") ?: ""
+        val secretAccessKey = stringField(obj, "secretAccessKey") ?: ""
+        val vaultPassword = stringField(obj, "vaultPassword") ?: ""
 
         val region = stringField(obj, "region")?.takeIf { it.isNotEmpty() } ?: defaultRegion
         val prefix = stringField(obj, "prefix") ?: defaultPrefix
