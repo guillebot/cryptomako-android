@@ -9,6 +9,8 @@ Android companion to [CryptoMako](https://github.com/guillebot/cryptomako): unlo
 
 **Play Store:** not published yet — see `docs/play-listing.md` and `store/` for draft listing + signing notes.
 
+**Docs site (GitHub Pages):** https://guillebot.github.io/cryptomako-android/ — source in [`docs/`](docs/) (`index.html`, `privacy.html`).
+
 **Launcher icon:** CryptoMako brand mark from sibling monorepo `guillebot/cryptomako` → `docs/assets/brand/` (`icon.png` / `icon-512.png`). Adaptive + density mipmaps under `app/src/main/res/mipmap-*`; do not invent alternate marks.
 
 ## Modules
